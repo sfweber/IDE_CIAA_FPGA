@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -49,6 +50,7 @@ class Runner:
     def __init__(self, log_file: Path):
         log_file.parent.mkdir(parents=True, exist_ok=True)
         self.log = log_file.open("w", encoding="utf-8", errors="replace")
+        self.sim_end_fs: int | None = None
 
     def close(self) -> None:
         self.log.close()
@@ -156,6 +158,25 @@ def quote_yosys(path: Path) -> str:
     return '"' + path.as_posix().replace('"', '\\"') + '"'
 
 
+TIME_UNITS_FS = {
+    "fs": 1, "ps": 10**3, "ns": 10**6, "us": 10**9, "ms": 10**12,
+    "sec": 10**15, "min": 60 * 10**15, "hr": 3600 * 10**15,
+}
+
+
+def time_to_fs(text: str) -> int | None:
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(fs|ps|ns|us|ms|sec|min|hr)\s*", text)
+    if not match:
+        return None
+    return int(float(match.group(1)) * TIME_UNITS_FS[match.group(2)])
+
+
+def ghdl_end_time_fs(sim_output: str) -> int | None:
+    """Instante final informado por GHDL ("simulation stopped @140ns")."""
+    found = re.findall(r"simulation (?:stopped|finished)[^@\n]*@\s*(\d+(?:\.\d+)?\s*[a-z]+)", sim_output)
+    return time_to_fs(found[-1]) if found else None
+
+
 def simulate_vhdl(runner: Runner, config: dict, base: Path, output: Path) -> Path:
     simulation = config["simulation"]
     sources = resolve_sources(base, config["sources"], "diseño")
@@ -171,11 +192,14 @@ def simulate_vhdl(runner: Runner, config: dict, base: Path, output: Path) -> Pat
     all_sources = [str(path) for path in sources + test_sources]
     runner.run([exe("ghdl"), "-i", "--std=08", f"--workdir={work}", *all_sources], description="Importar VHDL")
     runner.run([exe("ghdl"), "-m", "--std=08", f"--workdir={work}", tb_top], description="Elaborar testbench VHDL")
-    wave = output / f"{tb_top}.vcd"
-    runner.run([
+    # GHW y no VCD: el VCD de GHDL omite las señales de tipo enumerado
+    # (por ejemplo, el estado de una máquina de estados).
+    wave = output / f"{tb_top}.ghw"
+    sim_output = runner.run([
         exe("ghdl"), "-r", "--std=08", f"--workdir={work}", tb_top,
-        "--assert-level=error", f"--stop-time={stop_time}", f"--vcd={wave}",
+        "--assert-level=error", f"--stop-time={stop_time}", f"--wave={wave}",
     ], description="Simular VHDL")
+    runner.sim_end_fs = ghdl_end_time_fs(sim_output) or time_to_fs(stop_time)
     return wave
 
 
@@ -234,16 +258,108 @@ def vcd_signals(wave: Path) -> list[tuple[str, int]]:
     return signals
 
 
-def gtkwave_save_file(wave: Path) -> Path | None:
-    if wave.suffix.lower() != ".vcd":
+def vcd_end_time(wave: Path) -> int | None:
+    """Última marca de tiempo del VCD, en las unidades del propio archivo."""
+    last = None
+    with wave.open("r", encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            if line.startswith("#") and line[1:].strip().isdigit():
+                last = int(line[1:])
+    return last
+
+
+def ghw_signals(wave: Path) -> list[tuple[str, str, str]]:
+    """Señales de un GHW como (instancia, nombre para GTKWave, tipo).
+
+    Usa `ghwdump -h`, que se distribuye junto con GHDL. De la instancia
+    superior se toman puertos y señales; de las internas solo las señales,
+    porque sus puertos repiten las señales de la instancia que las contiene.
+    """
+    ghwdump = exe("ghwdump", required=False)
+    if not ghwdump:
+        return []
+    try:
+        result = subprocess.run(
+            [ghwdump, "-h", str(wave)], capture_output=True,
+            text=True, encoding="utf-8", errors="replace", check=False,
+        )
+    except OSError:
+        return []
+    if result.returncode != 0:
+        return []
+    signals: list[tuple[str, str, str]] = []
+    scopes: list[tuple[int, str]] = []
+    for raw_line in result.stdout.splitlines():
+        depth = len(raw_line) - len(raw_line.lstrip(" "))
+        line = raw_line.strip()
+        while scopes and scopes[-1][0] >= depth:
+            scopes.pop()
+        match = re.fullmatch(r"(instance|generate-for|generate-if|block)\s+(\S+?):\s*", line)
+        if match:
+            scopes.append((depth, match.group(2)))
+            continue
+        match = re.fullmatch(r"(signal|port-\w+)\s+(\S+?):\s*(.*?):\s*#\d+(?:-#\d+)?", line)
+        if not match or not scopes:
+            continue
+        kind, name, type_name = match.groups()
+        if kind != "signal" and len(scopes) > 1:
+            continue
+        vector = re.search(r"\((\d+)\s+(?:downto|to)\s+(\d+)\)\s*$", type_name)
+        if vector:
+            name += f"[{vector.group(1)}:{vector.group(2)}]"
+        instance = ".".join(scope for _, scope in scopes)
+        signals.append((instance, f"top.{instance}.{name}", type_name))
+    return signals
+
+
+def gtkwave_zoom(duration: int | None, width_px: int = 900) -> str | None:
+    """Línea de zoom para que todo el intervalo entre en la ventana.
+
+    Misma cuenta que "Zoom Best Fit" de GTKWave: zoom = -log2(duración / ancho * 200),
+    con la duración en las unidades de tiempo del archivo.
+    """
+    if not duration or duration <= 0:
         return None
-    signals = vcd_signals(wave)
-    if not signals:
+    zoom = min(0.0, -math.log2(duration / width_px * 200.0))
+    return f"*{zoom:.6f} -1"
+
+
+def gtkwave_save_file(wave: Path, end_fs: int | None = None) -> Path | None:
+    suffix = wave.suffix.lower()
+    lines = ["[*]", "[timestart] 0"]
+    if suffix == ".vcd":
+        signals = vcd_signals(wave)
+        if not signals:
+            return None
+        zoom = gtkwave_zoom(vcd_end_time(wave))
+        if zoom:
+            lines.append(zoom)
+        lines.append("[sst_expanded] 1")
+        for name, width in signals:
+            lines.extend(("@22" if width > 1 else "@28", name))
+    elif suffix == ".ghw":
+        ghw = ghw_signals(wave)
+        if not ghw:
+            return None
+        zoom = gtkwave_zoom(end_fs)
+        if zoom:
+            lines.append(zoom)
+        lines.append("[sst_expanded] 1")
+        previous = None
+        for instance, name, type_name in ghw:
+            if instance != previous:
+                lines.extend(("@200", f"-{instance}"))
+                previous = instance
+            if name.endswith("]"):
+                flag = "@22"
+            elif type_name.startswith(("integer", "natural", "positive")):
+                flag = "@24"
+            else:
+                flag = "@28"
+            lines.extend((flag, name))
+    else:
         return None
     save_file = wave.parent / "mostrar_senales.gtkw"
-    lines = ["[*]", "[timestart] 0", "[sst_expanded] 1"]
-    for name, width in signals:
-        lines.extend(("@22" if width > 1 else "@28", name))
     save_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return save_file
 
@@ -262,7 +378,7 @@ def open_wave(runner: Runner, wave: Path, tb_top: str | None) -> None:
         runner.write("Cierre Surfer para continuar.")
         runner.run([surfer, "--command-file", str(command_file), str(wave)], description="Abrir diagrama temporal")
     elif gtkwave:
-        save_file = gtkwave_save_file(wave)
+        save_file = gtkwave_save_file(wave, runner.sim_end_fs)
         command = [gtkwave, str(wave)]
         if save_file:
             command.append(str(save_file))

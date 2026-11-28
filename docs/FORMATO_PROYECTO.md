@@ -52,7 +52,7 @@ Aunque la FPGA física es HX4K, la base de datos de nextpnr la selecciona como v
 - `enabled` define el comportamiento predeterminado; el usuario puede cambiarlo desde el menú o la consola.
 - `top` es la entidad o módulo del testbench.
 - `sources` puede contener varios archivos auxiliares.
-- En VHDL, `stop_time` limita la duración y se genera un GHW automáticamente.
+- En VHDL, `stop_time` limita la duración y se genera un GHW automáticamente (incluye las señales de tipo enumerado, como el estado de una máquina de estados).
 - En Verilog, `wave_file` debe coincidir con el nombre usado por `$dumpfile`.
 
 ## Varias fuentes e inclusiones
