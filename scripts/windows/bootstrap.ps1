@@ -94,20 +94,26 @@ if(!(Test-Ghdl $ghdlExe)){
 }
 
 $temporaryDrive=$null
-if($suite -match '\s'){
+# Unidad temporal si la ruta tiene espacios (Icarus Verilog) o caracteres no ASCII
+# (Yosys no encuentra su carpeta share/ bajo una ruta con tildes o enies).
+if($suite -match '\s' -or $suite -match '[^\x00-\x7F]'){
  foreach($letter in @('Z','Y','X','W','V','U','T','S','R')){
   if(!(Test-Path "$letter`:")){
    & "$env:SystemRoot\System32\subst.exe" "$letter`:" $suite
    if($LASTEXITCODE -eq 0){$temporaryDrive="$letter`:";$suite="$temporaryDrive\";break}
   }
  }
- if(!$temporaryDrive){throw 'La ruta contiene espacios e Icarus Verilog necesita una letra de unidad temporal, pero no hay ninguna disponible entre R: y Z:.'}
- Write-Host "Compatibilidad con rutas con espacios: $temporaryDrive apunta temporalmente a OSS CAD Suite." -ForegroundColor DarkGray
+ if(!$temporaryDrive){throw 'La ruta contiene espacios, tildes o enies y las herramientas necesitan una letra de unidad temporal, pero no hay ninguna disponible entre R: y Z:.'}
+ Write-Host "Compatibilidad con rutas con espacios o tildes: $temporaryDrive apunta temporalmente a OSS CAD Suite." -ForegroundColor DarkGray
 }
 
 $env:PATH=(Join-Path $suite 'bin')+';'+(Join-Path $suite 'lib')+';'+(Join-Path $ghdlDir 'bin')+';'+$env:PATH
 $env:CIAA_TOOLCHAIN=$suite
 $env:PYTHONUTF8='1'
+# El Python de OSS CAD Suite (MinGW) decodifica mal los argumentos con tildes o enies;
+# con esta variable los lee en la pagina de codigos de Windows.
+$env:PYTHONLEGACYWINDOWSFSENCODING='1'
+$env:PYTHONIOENCODING='utf-8'
 $python=$null
 $bundledPython=@(Get-ChildItem -LiteralPath $suite -Recurse -File -Filter 'python3.exe' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName)
 if($offlineBundle -and $bundledPython.Count){$python=$bundledPython[0]}

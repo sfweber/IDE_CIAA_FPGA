@@ -60,8 +60,8 @@ class Runner:
         self.log.write(text + "\n")
         self.log.flush()
 
-    def run(self, args: list[str], cwd: Path | None = None, description: str | None = None) -> str:
-        if description:
+    def run(self, args: list[str], cwd: Path | None = None, description: str | None = None, announce: bool = True) -> str:
+        if description and announce:
             self.write(f"\n== {description} ==")
         self.write("$ " + subprocess.list2cmdline([str(x) for x in args]))
         process = subprocess.Popen(
@@ -190,15 +190,19 @@ def simulate_vhdl(runner: Runner, config: dict, base: Path, output: Path) -> Pat
     work = output / "ghdl_work"
     work.mkdir()
     all_sources = [str(path) for path in sources + test_sources]
-    runner.run([exe("ghdl"), "-i", "--std=08", f"--workdir={work}", *all_sources], description="Importar VHDL")
-    runner.run([exe("ghdl"), "-m", "--std=08", f"--workdir={work}", tb_top], description="Elaborar testbench VHDL")
+    # GHDL se ejecuta dentro de la carpeta de salida y recibe nombres
+    # relativos: en Windows, la simulación no puede crear la forma de onda
+    # si su ruta absoluta tiene tildes o eñes.
+    workdir = f"--workdir={work.name}"
+    runner.run([exe("ghdl"), "-i", "--std=08", workdir, *all_sources], cwd=output, description="Importar VHDL")
+    runner.run([exe("ghdl"), "-m", "--std=08", workdir, tb_top], cwd=output, description="Elaborar testbench VHDL")
     # GHW y no VCD: el VCD de GHDL omite las señales de tipo enumerado
     # (por ejemplo, el estado de una máquina de estados).
     wave = output / f"{tb_top}.ghw"
     sim_output = runner.run([
-        exe("ghdl"), "-r", "--std=08", f"--workdir={work}", tb_top,
-        "--assert-level=error", f"--stop-time={stop_time}", f"--wave={wave}",
-    ], description="Simular VHDL")
+        exe("ghdl"), "-r", "--std=08", workdir, tb_top,
+        "--assert-level=error", f"--stop-time={stop_time}", f"--wave={wave.name}",
+    ], cwd=output, description="Simular VHDL")
     runner.sim_end_fs = ghdl_end_time_fs(sim_output) or time_to_fs(stop_time)
     return wave
 
@@ -396,22 +400,25 @@ def synthesize(runner: Runner, config: dict, base: Path, output: Path) -> Path:
     if config["language"] == "vhdl":
         netlist = output / f"{top}_from_vhdl.v"
         runner.run([
-            exe("ghdl"), "--synth", "--std=08", "--out=verilog", f"-o={netlist}",
+            exe("ghdl"), "--synth", "--std=08", "--out=verilog", f"-o={netlist.name}",
             *[str(path) for path in sources], "-e", top,
-        ], description="Sintetizar VHDL a netlist Verilog")
-        read_lines = [f"read_verilog -sv {quote_yosys(netlist)}"]
+        ], cwd=output, description="Sintetizar VHDL a netlist Verilog")
+        read_lines = [f"read_verilog -sv {quote_yosys(Path(netlist.name))}"]
     else:
         include_options = " ".join(f"-I{quote_yosys(project_path(base, item))}" for item in config.get("include_dirs", []))
         files = " ".join(quote_yosys(path) for path in sources)
         read_lines = [f"read_verilog -sv {include_options} {files}".strip()]
 
+    # Yosys, nextpnr e icepack se ejecutan dentro de la carpeta de salida y
+    # reciben nombres relativos: en Windows, nextpnr no abre un archivo cuya
+    # ruta absoluta tenga tildes o eñes.
     json_file = output / f"{top}.json"
     ys_file = output / "synthesis.ys"
     ys_file.write_text(
-        "\n".join(read_lines + [f"synth_ice40 -top {top} -json {quote_yosys(json_file)}", "check -assert", ""]),
+        "\n".join(read_lines + [f"synth_ice40 -top {top} -json {quote_yosys(Path(json_file.name))}", "check -assert", ""]),
         encoding="ascii",
     )
-    runner.run([exe("yosys"), "-Q", "-q", "-s", str(ys_file)], description="Síntesis Yosys")
+    runner.run([exe("yosys"), "-Q", "-q", "-s", ys_file.name], cwd=output, description="Síntesis Yosys")
 
     if not config.get("pcf"):
         raise IdeError("La síntesis necesita un archivo PCF.")
@@ -423,13 +430,18 @@ def synthesize(runner: Runner, config: dict, base: Path, output: Path) -> Path:
     package = device.get("package", "tq144:4k")
     frequency = str(device.get("frequency_mhz", 12))
     asc_file = output / f"{top}.asc"
+    pcf_copy = output / "pines.pcf"
+    shutil.copyfile(pcf, pcf_copy)
+    pnr_stage = "Asignación de pines, ruteo y temporización"
+    runner.write(f"\n== {pnr_stage} ==")
+    runner.write(f"PCF: {pcf} (copiado a {pcf_copy.name})")
     pnr_output = runner.run([
         exe("nextpnr-ice40"), f"--{family}", "--package", package,
-        "--json", str(json_file), "--pcf", str(pcf), "--asc", str(asc_file),
+        "--json", json_file.name, "--pcf", pcf_copy.name, "--asc", asc_file.name,
         "--freq", frequency,
-    ], description="Asignación de pines, ruteo y temporización")
+    ], cwd=output, description=pnr_stage, announce=False)
     bitstream = output / f"{top}.bin"
-    runner.run([exe("icepack"), str(asc_file), str(bitstream)], description="Generar bitstream")
+    runner.run([exe("icepack"), asc_file.name, bitstream.name], cwd=output, description="Generar bitstream")
     report = synthesis_report(pnr_output, bitstream, frequency)
     report_file = output / "informe_sintesis.txt"
     report_file.write_text(report, encoding="utf-8")
@@ -521,7 +533,13 @@ def publish_synthesis_results(runner: Runner, config: dict, base: Path, output: 
 def show_synthesis_report(report: Path, bitstream: Path, will_program: bool, ask_program: bool = False) -> bool | None:
     if platform.system() != "Windows":
         return None
-    powershell = shutil.which("powershell.exe") or shutil.which("powershell")
+    # Ruta completa primero, como hace el .bat: la consola puede no tener
+    # System32 en el PATH.
+    system_powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    if system_powershell.is_file():
+        powershell = str(system_powershell)
+    else:
+        powershell = shutil.which("powershell.exe") or shutil.which("powershell")
     script = ROOT / "scripts" / "windows" / "mostrar_informe_sintesis.ps1"
     if not powershell or not script.is_file():
         raise IdeError("No se pudo abrir la ventana con los resultados de síntesis.")
