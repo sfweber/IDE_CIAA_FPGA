@@ -20,6 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 BUILD_ROOT = ROOT / "build"
 TOOLS = ("yosys", "nextpnr-ice40", "icepack", "iceprog", "iverilog", "vvp", "ghdl")
+PROGRESS_LINE = re.compile(r"addr 0x[0-9A-Fa-f]+\s+(\d+)%")
 
 
 class IdeError(RuntimeError):
@@ -71,11 +72,32 @@ class Runner:
         )
         assert process.stdout is not None
         captured: list[str] = []
+        # iceprog informa el avance con una línea por bloque de 256 bytes
+        # ("addr 0x000100   0%"): miles de líneas por operación. Se muestran
+        # como un único porcentaje que se actualiza en el lugar y no se
+        # guardan en el registro.
+        in_progress = False
+        last_percent = ""
         for line in process.stdout:
             line = line.rstrip("\r\n")
+            progress = PROGRESS_LINE.fullmatch(line.strip())
+            if progress:
+                if progress.group(1) != last_percent:
+                    last_percent = progress.group(1)
+                    print(f"\r  avance: {last_percent:>3}%", end="", flush=True)
+                in_progress = True
+                continue
+            if in_progress:
+                if not line.strip():
+                    continue
+                print()
+                in_progress = False
+                last_percent = ""
             captured.append(line)
             print(line)
             self.log.write(line + "\n")
+        if in_progress:
+            print()
         code = process.wait()
         self.log.flush()
         if code != 0:
@@ -511,8 +533,14 @@ def program_flash(runner: Runner, bitstream: Path, programmer: dict | None = Non
     runner.write(f"Respaldo: {backup} | SHA-256: {sha256(backup)}")
     runner.run([exe("iceprog"), *selected_args, str(bitstream)], description="Programar Flash")
     verify = bitstream.parent / "flash_verification.bin"
-    runner.run([exe("iceprog"), *selected_args, "-R", str(bitstream.stat().st_size), str(verify)], description="Leer Flash para comparar")
-    if verify.read_bytes() != bitstream.read_bytes():
+    # La lectura de comparación es un archivo de trabajo: no se deja en la
+    # carpeta del bitstream, que en el asistente es la de los fuentes.
+    try:
+        runner.run([exe("iceprog"), *selected_args, "-R", str(bitstream.stat().st_size), str(verify)], description="Leer Flash para comparar")
+        matches = verify.read_bytes() == bitstream.read_bytes()
+    finally:
+        verify.unlink(missing_ok=True)
+    if not matches:
         raise IdeError("La comparación posterior de la Flash falló.")
     runner.write("PROGRAMACIÓN Y COMPARACIÓN APROBADAS.")
 
