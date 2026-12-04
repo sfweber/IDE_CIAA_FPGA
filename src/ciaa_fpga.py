@@ -414,10 +414,17 @@ def synthesize(runner: Runner, config: dict, base: Path, output: Path) -> Path:
     # ruta absoluta tenga tildes o eñes.
     json_file = output / f"{top}.json"
     ys_file = output / "synthesis.ys"
-    ys_file.write_text(
-        "\n".join(read_lines + [f"synth_ice40 -top {top} -json {quote_yosys(Path(json_file.name))}", "check -assert", ""]),
-        encoding="ascii",
-    )
+    # En Verilog el guion nombra los fuentes por su ruta absoluta. En Windows,
+    # Yosys abre los archivos con la página de códigos ANSI del sistema, así
+    # que el guion se escribe en esa misma codificación.
+    ys_text = "\n".join(read_lines + [f"synth_ice40 -top {top} -json {quote_yosys(Path(json_file.name))}", "check -assert", ""])
+    try:
+        ys_file.write_bytes(ys_text.encode("mbcs" if os.name == "nt" else "utf-8", errors="strict"))
+    except UnicodeEncodeError as error:
+        raise IdeError(
+            "La ruta de los fuentes tiene caracteres que Windows no puede pasarle a Yosys. "
+            "Mueva el proyecto a una carpeta con nombre más simple."
+        ) from error
     runner.run([exe("yosys"), "-Q", "-q", "-s", ys_file.name], cwd=output, description="Síntesis Yosys")
 
     if not config.get("pcf"):
