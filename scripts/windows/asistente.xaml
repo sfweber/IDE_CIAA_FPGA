@@ -1,0 +1,223 @@
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:sys="clr-namespace:System;assembly=mscorlib"
+        Title="IDE CIAA FPGA"
+        Width="700" MinWidth="600" MinHeight="420"
+        SizeToContent="Height"
+        WindowStartupLocation="CenterScreen"
+        FontFamily="Segoe UI" FontSize="13"
+        UseLayoutRounding="True"
+        TextOptions.TextFormattingMode="Display">
+
+  <Window.Resources>
+    <!-- Todos los textos con tildes viven aca: Windows PowerShell 5.1 lee los
+         .ps1 sin BOM como ANSI, asi que el script se mantiene en ASCII. -->
+    <sys:String x:Key="LblTopVhdl">Entidad top-level:</sys:String>
+    <sys:String x:Key="LblTopVerilog">Módulo top-level:</sys:String>
+    <sys:String x:Key="LblTbTopVhdl">Entidad del testbench:</sys:String>
+    <sys:String x:Key="LblTbTopVerilog">Módulo del testbench:</sys:String>
+
+    <sys:String x:Key="FilterVhdl">Fuentes VHDL (*.vhd;*.vhdl)|*.vhd;*.vhdl</sys:String>
+    <sys:String x:Key="FilterVerilog">Fuentes Verilog (*.v;*.sv)|*.v;*.sv</sys:String>
+    <sys:String x:Key="FilterPcf">Asignación de pines (*.pcf)|*.pcf</sys:String>
+    <sys:String x:Key="FilterProject">Proyectos (*.json)|*.json</sys:String>
+
+    <sys:String x:Key="DlgSources">Agregar archivos fuente del diseño (sin el testbench)</sys:String>
+    <sys:String x:Key="DlgTest">Agregar el testbench y sus archivos auxiliares</sys:String>
+    <sys:String x:Key="DlgPcf">Elegir el archivo de asignación de pines (PCF)</sys:String>
+    <sys:String x:Key="DlgProject">Abrir un proyecto</sys:String>
+
+    <sys:String x:Key="ConsoleOpen">Complete los datos en la ventana «IDE CIAA FPGA». Esta consola muestra los mensajes de las herramientas.</sys:String>
+
+    <sys:String x:Key="ProjectNone">Proyecto: todavía sin guardar. Se guarda junto al archivo del top-level al simular o compilar.</sys:String>
+    <sys:String x:Key="ProjectSaved">Proyecto: {0}</sys:String>
+    <sys:String x:Key="ProjectPending">Proyecto (con cambios sin guardar): {0}</sys:String>
+
+    <sys:String x:Key="HintStart">Complete las secciones 1 y 3 para compilar. La sección 2 es opcional.</sys:String>
+    <sys:String x:Key="HintReady">Listo para simular o compilar.</sys:String>
+    <sys:String x:Key="HintProgramReady">El bitstream está al día: se puede programar la placa.</sys:String>
+    <sys:String x:Key="HintProgramStale">Para programar, compile primero: no hay un bitstream al día de este proyecto.</sys:String>
+
+    <sys:String x:Key="OkSimulate">Simulación finalizada correctamente.</sys:String>
+    <sys:String x:Key="OkBuild">Compilación correcta: síntesis, place and route y bitstream generados.</sys:String>
+    <sys:String x:Key="OkProgram">Programación y verificación correctas.</sys:String>
+    <sys:String x:Key="FailSimulate">La simulación falló (código {0}). Revise los mensajes en la consola.</sys:String>
+    <sys:String x:Key="FailBuild">La compilación falló (código {0}). Revise los mensajes en la consola.</sys:String>
+    <sys:String x:Key="FailProgram">La programación falló (código {0}). Revise los mensajes en la consola.</sys:String>
+
+    <sys:String x:Key="ErrNoSources">Falta la sección 1: agregue al menos un archivo fuente del diseño.</sys:String>
+    <sys:String x:Key="ErrMissingFile">No se encuentra el archivo: {0}</sys:String>
+    <sys:String x:Key="ErrTop">Falta la sección 1: el nombre del top-level está vacío o no es válido (letras, números y guion bajo).</sys:String>
+    <sys:String x:Key="ErrNoTest">Falta la sección 2: para simular, agregue el archivo del testbench.</sys:String>
+    <sys:String x:Key="ErrTbTop">Falta la sección 2: el nombre del testbench está vacío o no es válido.</sys:String>
+    <sys:String x:Key="ErrStopTime">Sección 2: el tiempo de simulación no es válido. Ejemplos: 500ns, 20us, 10ms.</sys:String>
+    <sys:String x:Key="ErrNoPcf">Falta la sección 3: para compilar, elija el archivo de asignación de pines (PCF).</sys:String>
+    <sys:String x:Key="ErrLoad">No se pudo abrir el proyecto {0}: {1}</sys:String>
+    <sys:String x:Key="ErrGeneric">Error del asistente: {0}</sys:String>
+
+    <Style TargetType="Button">
+      <Setter Property="Padding" Value="12,4"/>
+      <Setter Property="MinWidth" Value="84"/>
+      <Setter Property="Margin" Value="6,0,0,0"/>
+    </Style>
+    <Style TargetType="GroupBox">
+      <Setter Property="Padding" Value="8,6,8,8"/>
+      <Setter Property="Margin" Value="0,0,0,10"/>
+    </Style>
+    <Style x:Key="FieldLabel" TargetType="TextBlock">
+      <Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="Margin" Value="0,0,8,0"/>
+    </Style>
+    <Style x:Key="SectionHeader" TargetType="TextBlock">
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="FontSize" Value="14"/>
+    </Style>
+  </Window.Resources>
+
+  <DockPanel>
+    <Menu DockPanel.Dock="Top">
+      <MenuItem Header="_Archivo">
+        <MenuItem x:Name="NewProject" Header="_Nuevo proyecto"/>
+        <MenuItem x:Name="OpenProject" Header="_Abrir proyecto…"/>
+        <Separator/>
+        <MenuItem x:Name="ExitMenu" Header="_Salir"/>
+      </MenuItem>
+    </Menu>
+    <DockPanel Margin="14,10,14,14">
+
+    <!-- Acciones -->
+    <Grid DockPanel.Dock="Bottom" Margin="0,10,0,0">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="Auto"/>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="Auto"/>
+      </Grid.ColumnDefinitions>
+      <StackPanel Grid.Column="2" Orientation="Horizontal">
+        <Button x:Name="Simulate" Content="Simular" MinWidth="104" Padding="12,7"
+                ToolTip="Ejecuta el testbench y abre el diagrama temporal."/>
+        <Button x:Name="Build" Content="Compilar" MinWidth="104" Padding="12,7" FontWeight="SemiBold"
+                ToolTip="Síntesis, place and route y generación del bitstream. No necesita la placa."/>
+        <Button x:Name="Program" Content="Programar" MinWidth="104" Padding="12,7" IsEnabled="False"
+                ToolTipService.ShowOnDisabled="True"
+                ToolTip="Carga el bitstream de la última compilación en la placa."/>
+      </StackPanel>
+    </Grid>
+
+    <!-- Estado -->
+    <Border DockPanel.Dock="Bottom" BorderBrush="#FFC8C8C8" BorderThickness="1" Background="#FFF7F7F7" Padding="10,7">
+      <StackPanel>
+        <TextBlock x:Name="StatusText" TextWrapping="Wrap" FontWeight="SemiBold"/>
+        <TextBlock x:Name="HintText" TextWrapping="Wrap" Margin="0,3,0,0"/>
+        <TextBlock x:Name="ProjectPathText" TextWrapping="Wrap" Margin="0,3,0,0" Foreground="#FF606060" FontSize="12"/>
+      </StackPanel>
+    </Border>
+
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="0,0,2,0">
+      <StackPanel Grid.IsSharedSizeScope="True">
+
+        <!-- 1. Diseno -->
+        <GroupBox>
+          <GroupBox.Header>
+            <TextBlock Style="{StaticResource SectionHeader}" Text="1. Diseño"/>
+          </GroupBox.Header>
+          <Grid>
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="Auto" SharedSizeGroup="Etiquetas"/>
+              <ColumnDefinition Width="*"/>
+              <ColumnDefinition Width="Auto" SharedSizeGroup="Botones"/>
+            </Grid.ColumnDefinitions>
+            <Grid.RowDefinitions>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+
+            <TextBlock Grid.Row="0" Grid.Column="0" Style="{StaticResource FieldLabel}" Text="Lenguaje:"/>
+            <StackPanel Grid.Row="0" Grid.Column="1" Orientation="Horizontal" Margin="0,2,0,6">
+              <RadioButton x:Name="LanguageVhdl" Content="VHDL" GroupName="Language" IsChecked="True" Margin="0,0,18,0"/>
+              <RadioButton x:Name="LanguageVerilog" Content="Verilog / SystemVerilog" GroupName="Language"/>
+            </StackPanel>
+
+            <TextBlock Grid.Row="1" Grid.Column="0" Style="{StaticResource FieldLabel}" VerticalAlignment="Top" Margin="0,3,8,0"
+                       Text="Archivos fuente:"/>
+            <ListBox x:Name="SourcesList" Grid.Row="1" Grid.Column="1" Height="66" SelectionMode="Extended"
+                     ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                     ToolTip="Archivos sintetizables del diseño. El testbench va en la sección 2."/>
+            <StackPanel Grid.Row="1" Grid.Column="2">
+              <Button x:Name="AddSource" Content="Agregar…"/>
+              <Button x:Name="RemoveSource" Content="Quitar" Margin="6,6,0,0"/>
+            </StackPanel>
+
+            <TextBlock x:Name="TopLabel" Grid.Row="2" Grid.Column="0" Style="{StaticResource FieldLabel}" Margin="0,8,8,0"
+                       Text="Entidad top-level:"/>
+            <ComboBox x:Name="TopCombo" Grid.Row="2" Grid.Column="1" IsEditable="True" Margin="0,8,0,0"
+                      ToolTip="Se detecta de los archivos fuente. Puede elegir otra de la lista."/>
+          </Grid>
+        </GroupBox>
+
+        <!-- 2. Simulacion -->
+        <GroupBox>
+          <GroupBox.Header>
+            <TextBlock Style="{StaticResource SectionHeader}" Text="2. Simulación (opcional)"/>
+          </GroupBox.Header>
+          <Grid>
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="Auto" SharedSizeGroup="Etiquetas"/>
+              <ColumnDefinition Width="*"/>
+              <ColumnDefinition Width="Auto" SharedSizeGroup="Botones"/>
+            </Grid.ColumnDefinitions>
+            <Grid.RowDefinitions>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+
+            <TextBlock Grid.Row="0" Grid.Column="0" Style="{StaticResource FieldLabel}" VerticalAlignment="Top" Margin="0,3,8,0"
+                       Text="Testbench:"/>
+            <ListBox x:Name="TestList" Grid.Row="0" Grid.Column="1" Height="48" SelectionMode="Extended"
+                     ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                     ToolTip="Archivo del testbench y, si los hay, sus archivos auxiliares."/>
+            <StackPanel Grid.Row="0" Grid.Column="2">
+              <Button x:Name="AddTest" Content="Agregar…"/>
+              <Button x:Name="RemoveTest" Content="Quitar" Margin="6,6,0,0"/>
+            </StackPanel>
+
+            <TextBlock x:Name="TbTopLabel" Grid.Row="1" Grid.Column="0" Style="{StaticResource FieldLabel}" Margin="0,8,8,0"
+                       Text="Entidad del testbench:"/>
+            <ComboBox x:Name="TbTopCombo" Grid.Row="1" Grid.Column="1" IsEditable="True" Margin="0,8,0,0"/>
+
+            <TextBlock Grid.Row="2" Grid.Column="0" Style="{StaticResource FieldLabel}" Margin="0,8,8,0"
+                       Text="Tiempo de simulación:"/>
+            <StackPanel Grid.Row="2" Grid.Column="1" Orientation="Horizontal" Margin="0,8,0,0">
+              <TextBox x:Name="StopTime" Width="90" Text="10ms" VerticalContentAlignment="Center"/>
+              <TextBlock Text="Ejemplos: 500ns, 20us, 10ms" VerticalAlignment="Center" Margin="10,0,0,0" Foreground="#FF606060"/>
+            </StackPanel>
+          </Grid>
+        </GroupBox>
+
+        <!-- 3. Pines -->
+        <GroupBox Margin="0">
+          <GroupBox.Header>
+            <TextBlock Style="{StaticResource SectionHeader}" Text="3. Asignación de pines"/>
+          </GroupBox.Header>
+          <Grid>
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="Auto" SharedSizeGroup="Etiquetas"/>
+              <ColumnDefinition Width="*"/>
+              <ColumnDefinition Width="Auto" SharedSizeGroup="Botones"/>
+            </Grid.ColumnDefinitions>
+            <TextBlock Grid.Column="0" Style="{StaticResource FieldLabel}" Text="Archivo PCF:"/>
+            <TextBox x:Name="PcfPath" Grid.Column="1" IsReadOnly="True" VerticalContentAlignment="Center"
+                     ToolTip="Indica a qué pin de la FPGA va cada puerto del top-level."/>
+            <StackPanel Grid.Column="2" Orientation="Horizontal">
+              <Button x:Name="BrowsePcf" Content="Examinar…"/>
+              <Button x:Name="ClearPcf" Content="Quitar"/>
+            </StackPanel>
+          </Grid>
+        </GroupBox>
+
+      </StackPanel>
+    </ScrollViewer>
+    </DockPanel>
+  </DockPanel>
+</Window>

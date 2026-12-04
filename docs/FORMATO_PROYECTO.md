@@ -19,6 +19,7 @@
 ```
 
 - `results_dir` es opcional. Copia allí el informe y el bitstream con fecha y hora, sin sobrescribir ejecuciones anteriores.
+- `results_overwrite` es opcional y solo tiene efecto junto con `results_dir`. Con `true`, el informe y el bitstream se copian con nombre fijo (`<top>_informe_sintesis.txt` y `<top>.bin`) y cada compilación reemplaza a la anterior. El historial completo queda en `build/`.
 - `show_synthesis_report` abre en Windows una ventana con el informe antes de programar la FPGA.
 - `ask_program_after_synthesis` agrega a esa ventana las opciones `Programar FPGA` y `No programar`. La placa no se necesita para sintetizar, rutear ni generar el bitstream.
 - El asistente interactivo configura automáticamente `results_dir` con la carpeta del archivo que contiene el top level.

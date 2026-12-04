@@ -64,18 +64,23 @@ La base abierta utilizada por nextpnr identifica este encapsulado mediante `hx8k
 1. Descargar `IDE_CIAA_FPGA_<version>_Windows_x64_Completa.zip` o `IDE_CIAA_FPGA_<version>_Windows_x64_Liviana.zip` desde Releases y comprobar su SHA-256 con `SHA256SUMS.txt`.
 2. Extraer todo el ZIP. No requiere una ubicación fija.
 3. Ejecutar **`IDE_CIAA_FPGA.bat`**. Ese único archivo verifica y prepara todo lo necesario; la edición liviana necesita Internet la primera vez.
-4. Leer el cartel inicial y elegir VHDL o Verilog/SystemVerilog.
-5. En VHDL, cargar los archivos sintetizables uno por uno. Después de cada archivo, el asistente muestra la lista y pregunta si falta agregar otro. Al finalizar propone el top level detectado, que se puede aceptar o corregir. En Verilog/SystemVerilog se pueden seleccionar juntos todos los fuentes.
-6. Responder si se quiere ejecutar la simulación funcional RTL. El testbench se solicita solamente cuando la respuesta es afirmativa.
-7. Revisar el diagrama temporal, que se abre automáticamente si la simulación termina correctamente.
-8. Seleccionar el archivo PCF, sintetizar, rutear y generar el bitstream. Para llegar hasta este punto no es necesario conectar la placa.
-9. Revisar el informe de síntesis y elegir `Programar FPGA` o `No programar`. Solo la primera opción intenta acceder al dispositivo.
+4. Completar la ventana del asistente, que muestra todo lo que el programa necesita:
+   - **1. Diseño:** el lenguaje (VHDL o Verilog/SystemVerilog) y los archivos fuente sintetizables; se pueden agregar varios a la vez. El top-level se detecta solo y se puede cambiar eligiendo otro de la lista.
+   - **2. Simulación (opcional):** el testbench y, en VHDL, el tiempo de simulación.
+   - **3. Asignación de pines:** el archivo PCF.
+5. Usar los tres botones, en cualquier orden y las veces que haga falta:
+   - **Simular** ejecuta el testbench y abre el diagrama temporal. No necesita el PCF.
+   - **Compilar** hace la síntesis, el place and route y genera el bitstream. No necesita la placa conectada. Al terminar muestra el informe.
+   - **Programar** carga en la placa el bitstream de la última compilación. Se habilita cuando ese bitstream está al día; si se modifica un fuente, el PCF o algún dato de la ventana, hay que volver a compilar.
+6. Mientras una acción se ejecuta, la ventana se oculta y la consola muestra los mensajes de las herramientas. Al terminar, la ventana vuelve con el resultado.
 
-El selector admite varios archivos tanto para el diseño como para el testbench. En VHDL no supone nombres ni agrega dependencias automáticamente: el usuario confirma cuándo terminó de cargar los fuentes. La detección del top level analiza qué entidades son utilizadas por las demás, por lo que no depende del orden de selección. La primera simulación es funcional RTL y no necesita el PCF. Después de una simulación correcta abre automáticamente el diagrama temporal. En VHDL también pregunta la duración máxima. En Verilog agrega un envoltorio de simulación que genera el archivo VCD aunque el testbench no incluya `$dumpfile` y `$dumpvars`. Se conservan los comandos de consola para automatizar el flujo mediante un `project.json`.
+El asistente guarda el proyecto como `<top>.proyecto.json` junto al archivo que contiene el top-level, con rutas relativas, y la próxima vez abre con ese proyecto cargado. El menú **Archivo** permite empezar uno nuevo o abrir otro, incluidos los `project.json` de `examples/`.
+
+La detección del top-level analiza qué entidades son utilizadas por las demás, por lo que no depende del orden de los archivos. En Verilog, si el testbench ya declara su archivo de ondas con `$dumpfile`, se usa ese; si no, el asistente agrega un envoltorio de simulación que genera el VCD. Se conservan los comandos de consola para automatizar el flujo mediante un `project.json`.
 
 El diagrama temporal de la simulación RTL no contiene los retardos físicos del FPGA. Durante el ruteo, nextpnr realiza análisis temporal estático y comprueba si el diseño cumple la frecuencia indicada en `frequency_mhz`. Este flujo no genera una simulación post-ruteo con retardos anotados.
 
-Al finalizar la síntesis se muestra un resumen con celdas lógicas, bloques de RAM, entradas/salidas, buffers globales, PLL, tamaño del bitstream y frecuencia máxima de cada reloj. En el asistente de Windows aparece una ventana con el informe completo y los botones `Programar FPGA` y `No programar`. El informe y el `.bin` se copian con fecha y hora junto al archivo que contiene el top level; también permanecen en la carpeta interna `build`.
+Al finalizar la síntesis se muestra un resumen con celdas lógicas, bloques de RAM, entradas/salidas, buffers globales, PLL, tamaño del bitstream y frecuencia máxima de cada reloj. En el asistente de Windows aparece una ventana con el informe completo. El informe y el `.bin` se copian junto al archivo que contiene el top-level con nombre fijo (`<top>_informe_sintesis.txt` y `<top>.bin`), de modo que cada compilación reemplaza a la anterior; el historial completo permanece en la carpeta interna `build`.
 
 La distribución detecta el archivo `OFFLINE_BUNDLE` y se detiene con un error claro si faltan herramientas. En ese modo nunca descarga paquetes ni reutiliza una instalación externa de Apio.
 

@@ -3,6 +3,7 @@
 /dist/
 /downloads/
 /tools/
+/ultimo_proyecto.txt
 __pycache__/
 *.pyc
 .pytest_cache/

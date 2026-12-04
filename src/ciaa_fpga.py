@@ -521,8 +521,14 @@ def publish_synthesis_results(runner: Runner, config: dict, base: Path, output: 
     destination.mkdir(parents=True, exist_ok=True)
     stamp = output.name
     top = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(config["top"]))
-    published_report = destination / f"{top}_informe_sintesis_{stamp}.txt"
-    published_bitstream = destination / f"{top}_{stamp}.bin"
+    if config.get("results_overwrite", False):
+        # Nombre fijo: quedan solo los resultados de la última compilación.
+        # El historial completo sigue en la carpeta de salida (build/).
+        published_report = destination / f"{top}_informe_sintesis.txt"
+        published_bitstream = destination / f"{top}.bin"
+    else:
+        published_report = destination / f"{top}_informe_sintesis_{stamp}.txt"
+        published_bitstream = destination / f"{top}_{stamp}.bin"
     shutil.copy2(report, published_report)
     shutil.copy2(bitstream, published_bitstream)
     runner.write(f"Informe copiado junto al top level: {published_report}")

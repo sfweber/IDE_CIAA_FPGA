@@ -134,17 +134,34 @@ if($offlineBundle){Write-Host 'Modo offline: se usan exclusivamente las herramie
 Write-Host "Herramientas listas: $suite" -ForegroundColor Green
 try {
  if(!$IdeArguments.Count){
-  $selection=& (Join-Path $PSScriptRoot 'seleccionar_diseno.ps1') -Root $root -Python $python
-  if(!$selection -or !$selection.ProjectFile){throw 'No se pudo preparar el proyecto seleccionado.'}
-  $arguments=@('build',$selection.ProjectFile)
-  $arguments+='--no-simulate'
-  $arguments+='--no-view'
-  if($selection.Program){$arguments+='--program'}
-  & $python (Join-Path $root 'src\ciaa_fpga.py') @arguments
+  # Bucle del asistente: la ventana devuelve una accion, se ejecuta con la
+  # salida a la vista en esta consola y la ventana vuelve con el resultado.
+  $assistant=Join-Path $PSScriptRoot 'seleccionar_diseno.ps1'
+  $ide=Join-Path $root 'src\ciaa_fpga.py'
+  $titles=@{simulate='Simular';build='Compilar';program='Programar'}
+  $lastAction=''
+  $lastCode=-1
+  while($true){
+   $output=@(& $assistant -Root $root -LastAction $lastAction -LastExitCode $lastCode)
+   $selection=@($output | Where-Object {$_ -and $_.PSObject.Properties['Action']} | Select-Object -Last 1)
+   if(!$selection.Count -or !$titles.ContainsKey([string]$selection[0].Action)){break}
+   $action=[string]$selection[0].Action
+   $arguments=switch($action){
+    'simulate' {@('simulate',$selection[0].RunProject,'--view')}
+    'build'    {@('build',$selection[0].ProjectFile,'--no-simulate','--no-view')}
+    'program'  {@('program',$selection[0].Bitstream)}
+   }
+   Write-Host "`n=== $($titles[$action]) ===" -ForegroundColor Cyan
+   Write-Host 'La ventana del asistente vuelve a abrirse al terminar.' -ForegroundColor DarkGray
+   & $python $ide @arguments
+   $lastCode=$LASTEXITCODE
+   $lastAction=$action
+  }
+  $resultCode=0
  } else {
   & $python (Join-Path $root 'src\ciaa_fpga.py') @IdeArguments
+  $resultCode=$LASTEXITCODE
  }
- $resultCode=$LASTEXITCODE
 } finally {
  if($temporaryDrive){& "$env:SystemRoot\System32\subst.exe" $temporaryDrive /d | Out-Null}
 }
