@@ -481,6 +481,77 @@ def synthesize(runner: Runner, config: dict, base: Path, output: Path) -> Path:
     return bitstream
 
 
+def system_powershell() -> str | None:
+    """Ruta de PowerShell. La completa primero: la consola puede no tener System32 en el PATH."""
+    candidate = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    if candidate.is_file():
+        return str(candidate)
+    return shutil.which("powershell.exe") or shutil.which("powershell")
+
+
+USB_GENERIC_DRIVERS = ("WINUSB", "LIBUSBK", "LIBUSB0")
+
+
+def programmer_usb_state(vid: str, pid: str, interface: str) -> tuple[str | None, str]:
+    """Por qué iceprog no pudo abrir el programador, según lo que ve el sistema.
+
+    Devuelve ("absent", "") si no hay ningún dispositivo USB con ese VID:PID,
+    ("driver", nombre) si está pero la interfaz no tiene un controlador que
+    iceprog pueda usar, ("ready", nombre) si lo tiene, y (None, "") si no se
+    pudo averiguar.
+    """
+    if not (re.fullmatch(r"[0-9A-Fa-f]{4}", vid) and re.fullmatch(r"[0-9A-Fa-f]{4}", pid)):
+        return None, ""
+    vid, pid = vid.upper(), pid.upper()
+    if platform.system() == "Windows":
+        powershell = system_powershell()
+        if not powershell:
+            return None, ""
+        query = (
+            "Get-PnpDevice -PresentOnly | "
+            f"Where-Object {{ $_.InstanceId -like 'USB\\VID_{vid}&PID_{pid}*' }} | "
+            "ForEach-Object { $_.InstanceId + '|' + $_.Service + '|' + $_.Class }"
+        )
+        try:
+            result = subprocess.run(
+                [powershell, "-NoProfile", "-NonInteractive", "-Command", query],
+                capture_output=True, text=True, errors="replace", timeout=30, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None, ""
+        if result.returncode != 0:
+            return None, ""
+        return classify_usb_devices(result.stdout, interface)
+    devices = Path("/sys/bus/usb/devices")
+    if not devices.is_dir():
+        return None, ""
+    for entry in devices.iterdir():
+        try:
+            if (entry / "idVendor").read_text().strip().upper() == vid and (entry / "idProduct").read_text().strip().upper() == pid:
+                return "ready", ""
+        except OSError:
+            continue
+    return "absent", ""
+
+
+def classify_usb_devices(listing: str, interface: str) -> tuple[str | None, str]:
+    """Interpreta las líneas "InstanceId|Service|Class" de Get-PnpDevice."""
+    rows = [line.strip().split("|") for line in listing.splitlines() if line.strip().upper().startswith("USB\\VID_")]
+    rows = [row for row in rows if len(row) == 3]
+    if not rows:
+        return "absent", ""
+    number = ord(interface.upper()[:1] or "A") - ord("A")
+    marker = f"&MI_{number:02d}"
+    for instance, service, device_class in rows:
+        if marker not in instance.upper():
+            continue
+        if service.upper() in USB_GENERIC_DRIVERS or (not service and device_class.upper() == "USBDEVICE"):
+            return "ready", service or device_class
+        return "driver", service or "ninguno"
+    # El dispositivo está, pero Windows no muestra esa interfaz por separado.
+    return None, ""
+
+
 def program_flash(runner: Runner, bitstream: Path, programmer: dict | None = None) -> None:
     programmer = programmer or {}
     vid = programmer.get("vid", "0403")
@@ -508,14 +579,38 @@ def program_flash(runner: Runner, bitstream: Path, programmer: dict | None = Non
         except IdeError:
             runner.write(f"No se pudo acceder con {label}; se probara el siguiente selector.")
     if selected_args is None:
-        if platform.system() == "Windows":
+        state, detail = programmer_usb_state(vid, pid, interface)
+        windows = platform.system() == "Windows"
+        zadig = (
+            "Abra Zadig, active Options > List All Devices, seleccione solamente "
+            "Dual RS232-HS (Interface 0) o USB Serial Converter A, compruebe USB ID "
+            f"{vid} {pid} e interfaz 00, elija WinUSB y pulse Replace Driver. "
+            "No cambie Interface 1, porque corresponde al puerto serie. Después "
+            "desenchufe y vuelva a enchufar la placa y repita la operación."
+        )
+        if state == "absent":
+            message = (
+                f"La PC no detecta la placa: no hay ningún dispositivo USB {vid}:{pid}. "
+                "Verifique que esté enchufada y que el cable micro-USB sea de datos: "
+                "con un cable que solo carga, la placa enciende pero la PC no la ve. "
+                "Pruebe con otro cable o con otro puerto USB."
+            )
+        elif state == "driver":
+            message = (
+                "La placa está conectada, pero el programador no tiene el controlador WinUSB "
+                f"(controlador actual: {detail}). Esto se hace una sola vez en cada PC. " + zadig
+            )
+        elif state == "ready" and windows:
+            message = (
+                "La placa está conectada y tiene el controlador correcto, pero no se pudo abrir. "
+                "Cierre otros programas que puedan estar usándola (otro programador u otra "
+                "ventana de este entorno), desenchufe y vuelva a enchufar la placa y repita la operación."
+            )
+        elif windows:
             message = (
                 "No se pudo abrir el programador FT2232H de la EDU-CIAA-FPGA. "
-                "Abra Zadig, active Options > List All Devices, seleccione solamente "
-                "Dual RS232-HS (Interface 0), compruebe USB ID 0403:6010 e interfaz 00, "
-                "elija WinUSB y pulse Replace Driver. No cambie Interface 1, porque corresponde "
-                "al puerto serie. Despues desconecte y vuelva a conectar la placa, cierre otros "
-                "programadores y repita la operacion."
+                "Verifique que la placa esté enchufada con un cable micro-USB de datos. "
+                "Si lo está, falta el controlador WinUSB: " + zadig
             )
         else:
             message = (
@@ -574,13 +669,7 @@ def publish_synthesis_results(runner: Runner, config: dict, base: Path, output: 
 def show_synthesis_report(report: Path, bitstream: Path, will_program: bool, ask_program: bool = False) -> bool | None:
     if platform.system() != "Windows":
         return None
-    # Ruta completa primero, como hace el .bat: la consola puede no tener
-    # System32 en el PATH.
-    system_powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
-    if system_powershell.is_file():
-        powershell = str(system_powershell)
-    else:
-        powershell = shutil.which("powershell.exe") or shutil.which("powershell")
+    powershell = system_powershell()
     script = ROOT / "scripts" / "windows" / "mostrar_informe_sintesis.ps1"
     if not powershell or not script.is_file():
         raise IdeError("No se pudo abrir la ventana con los resultados de síntesis.")
