@@ -9,7 +9,9 @@ param(
 
 # Asistente de ventana unica. Muestra todos los datos del proyecto, lo guarda
 # junto al archivo del top-level y devuelve la accion elegida:
-#   [pscustomobject]@{Action='simulate'|'build'|'program'|'exit'; ProjectFile; RunProject; Bitstream}
+#   [pscustomobject]@{Action='simulate'|'build'|'program'|'draw'|'testbench'|'exit'; ProjectFile; RunProject; Bitstream; Testbench}
+# 'draw' abre el editor de entradas dibujadas (pagina local en el navegador).
+# 'testbench' escribe en Testbench el testbench VHDL equivalente al dibujo.
 # RunProject es el proyecto a ejecutar: el guardado, salvo en la simulacion Verilog
 # de un testbench sin $dumpfile, donde es uno derivado dentro de build\.
 # No ejecuta las herramientas: eso lo hace bootstrap.ps1, con la salida a la vista.
@@ -129,7 +131,7 @@ $window=[Windows.Markup.XamlReader]::Parse([IO.File]::ReadAllText($xamlFile,[Tex
 $ui=@{Window=$window}
 $controlNames=@(
  'LanguageVhdl','LanguageVerilog','SourcesList','AddSource','RemoveSource','TopLabel','TopCombo',
- 'TestList','AddTest','RemoveTest','TbTopLabel','TbTopCombo','StopTime',
+ 'TestList','AddTest','RemoveTest','TbTopLabel','TbTopCombo','StopTime','StimulusText','DrawInputs','ToTestbench',
  'PcfPath','BrowsePcf','ClearPcf',
  'OpenProject','NewProject','ExitMenu','Simulate','Build','Program',
  'StatusText','HintText','ProjectPathText'
@@ -144,10 +146,11 @@ $defaultDevice=[ordered]@{nextpnr_device='hx8k';package='tq144:4k';frequency_mhz
 $defaultProgrammer=[ordered]@{vid='0403';pid='6010';index=0;interface='A'}
 $state=@{
  Loading=$false
+ ForceStimulus=$false
  LastDir=$null
  Device=$defaultDevice
  Programmer=$defaultProgrammer
- Result=[pscustomobject]@{Action='exit';ProjectFile=$null;RunProject=$null;Bitstream=$null}
+ Result=[pscustomobject]@{Action='exit';ProjectFile=$null;RunProject=$null;Bitstream=$null;Testbench=$null}
 }
 $pointerFile=Join-Path $Root 'ultimo_proyecto.txt'
 $utf8=New-Object System.Text.UTF8Encoding($false)
@@ -199,6 +202,8 @@ function Update-LanguageLabels{
  $ui.TopLabel.Text=if($vhdl){T 'LblTopVhdl'}else{T 'LblTopVerilog'}
  $ui.TbTopLabel.Text=if($vhdl){T 'LblTbTopVhdl'}else{T 'LblTbTopVerilog'}
  $ui.StopTime.IsEnabled=$vhdl
+ $ui.DrawInputs.IsEnabled=$vhdl
+ $ui.ToTestbench.IsEnabled=$vhdl
 }
 
 # Arma el contenido del proyecto a partir de lo que muestra la ventana.
@@ -217,6 +222,14 @@ function Get-Model{
  $stopTime=([string]$ui.StopTime.Text).Trim()
  $waveFile=$null
  if($language -eq 'verilog'){$waveFile=Get-DumpFile $tests}
+ # Entradas dibujadas: un archivo junto al fuente del top. El proyecto solo lo
+ # nombra para abrir el editor o pasar el dibujo a testbench (ForceStimulus).
+ # Simular usa siempre el testbench cargado.
+ $stimulusName=$top+'.estimulos.json'
+ $stimulusFile=Join-Path $dir $stimulusName
+ $drawnTop=$top+'_tb_dibujado'
+ $drawnTestbench=Join-Path $dir ($drawnTop+'.vhd')
+ $useStimulus=($language -eq 'vhdl') -and $state.ForceStimulus
 
  $project=[ordered]@{
   name=$top
@@ -240,7 +253,11 @@ function Get-Model{
   wave_file=$waveFile
   open_viewer=$true
  }
+ if($useStimulus){$project['simulation']['stimulus']=$stimulusName}
  return [pscustomobject]@{
+  StimulusFile=$stimulusFile
+  DrawnTop=$drawnTop
+  DrawnTestbench=$drawnTestbench
   Language=$language
   Top=$top
   Tests=$tests
@@ -283,6 +300,59 @@ function Test-BitstreamFresh($Model){
  return $true
 }
 
+function Get-Sha256([string]$File){
+ $sha=[Security.Cryptography.SHA256]::Create()
+ try {
+  $bytes=$sha.ComputeHash([IO.File]::ReadAllBytes($File))
+ } finally {
+  $sha.Dispose()
+ }
+ return ([BitConverter]::ToString($bytes)).Replace('-','').ToLowerInvariant()
+}
+
+# Valor de una linea "-- clave: valor" del encabezado del testbench generado.
+function Get-TestbenchMark([string]$File,[string]$Key){
+ $prefix='-- '+$Key+': '
+ foreach($line in @([IO.File]::ReadAllLines($File) | Select-Object -First 10)){
+  if($line.StartsWith($prefix)){return $line.Substring($prefix.Length).Trim()}
+ }
+ return ''
+}
+
+# Relacion entre el dibujo y su testbench: texto y color para la ventana.
+function Get-StimulusNote($Model){
+ $gray=New-Object Windows.Media.SolidColorBrush ([Windows.Media.Color]::FromRgb(96,96,96))
+ if($Model.Language -ne 'vhdl'){return @((T 'StimulusVerilog'),$gray)}
+ if(!(Test-File $Model.StimulusFile)){return @((T 'StimulusNone'),$gray)}
+ $stimulusLeaf=Split-Path -Leaf $Model.StimulusFile
+ $testbenchLeaf=Split-Path -Leaf $Model.DrawnTestbench
+ if(!(Test-File $Model.DrawnTestbench)){return @(((T 'StimulusPending') -f $stimulusLeaf),[Windows.Media.Brushes]::Firebrick)}
+ $mark=Get-TestbenchMark $Model.DrawnTestbench 'dibujo'
+ if($mark -ne (Get-Sha256 $Model.StimulusFile)){return @(((T 'StimulusStale') -f $stimulusLeaf,$testbenchLeaf),[Windows.Media.Brushes]::Firebrick)}
+ $loaded=@($Model.Tests | Where-Object {$_ -ieq $Model.DrawnTestbench})
+ if($loaded.Count){return @(((T 'StimulusCurrent') -f $stimulusLeaf,$testbenchLeaf),[Windows.Media.Brushes]::DarkGreen)}
+ return @(((T 'StimulusOther') -f $stimulusLeaf,$testbenchLeaf),[Windows.Media.Brushes]::Firebrick)
+}
+
+# Carga en la seccion 2 el testbench generado a partir del dibujo.
+function Use-DrawnTestbench{
+ $model=Get-Model
+ if(!$model -or !(Test-File $model.DrawnTestbench)){return}
+ $state.Loading=$true
+ try {
+  $ui.TestList.Items.Clear()
+  [void]$ui.TestList.Items.Add($model.DrawnTestbench)
+  Update-Tops
+  $ui.TbTopCombo.Text=$model.DrawnTop
+  $duration=Get-TestbenchMark $model.DrawnTestbench 'duracion'
+  if($duration -match $timePattern){$ui.StopTime.Text=$duration}
+ } finally {
+  $state.Loading=$false
+ }
+ $model=Get-Model
+ if($model){Save-Model $model}
+}
+
 function Update-State{
  try {
   $model=Get-Model
@@ -290,8 +360,12 @@ function Update-State{
    $ui.ProjectPathText.Text=T 'ProjectNone'
    $ui.Program.IsEnabled=$false
    $ui.HintText.Text=T 'HintStart'
+   $ui.StimulusText.Text=if((Get-Language) -eq 'vhdl'){T 'StimulusNone'}else{T 'StimulusVerilog'}
    return
   }
+  $note=@(Get-StimulusNote $model)
+  $ui.StimulusText.Text=[string]$note[0]
+  $ui.StimulusText.Foreground=$note[1]
   $ui.ProjectPathText.Text=if(Test-Dirty $model){(T 'ProjectPending') -f $model.File}else{(T 'ProjectSaved') -f $model.File}
   $fresh=Test-BitstreamFresh $model
   $ui.Program.IsEnabled=$fresh
@@ -374,6 +448,14 @@ function Get-ValidationError([string]$Action){
  if(!$sources.Count){return T 'ErrNoSources'}
  foreach($file in $sources){if(!(Test-File $file)){return (T 'ErrMissingFile') -f $file}}
  if(([string]$ui.TopCombo.Text).Trim() -notmatch $namePattern){return T 'ErrTop'}
+ if($Action -eq 'draw' -or $Action -eq 'testbench'){
+  if((Get-Language) -ne 'vhdl'){return T 'ErrDrawVhdl'}
+  if($Action -eq 'testbench'){
+   $drawn=Get-Model
+   if(!$drawn -or !(Test-File $drawn.StimulusFile)){return T 'ErrNoDrawing'}
+  }
+  return $null
+ }
  if($Action -eq 'simulate'){
   $tests=@(Get-ListPaths $ui.TestList)
   if(!$tests.Count){return T 'ErrNoTest'}
@@ -419,9 +501,14 @@ function New-VerilogRunProject($Model){
 function Start-Action([string]$Action){
  $problem=Get-ValidationError $Action
  if($problem){Set-Status $problem 'error';return}
- $model=Get-Model
- if(!$model){Set-Status (T 'ErrTop') 'error';return}
- Save-Model $model
+ $state.ForceStimulus=($Action -eq 'draw' -or $Action -eq 'testbench')
+ try {
+  $model=Get-Model
+  if(!$model){Set-Status (T 'ErrTop') 'error';return}
+  Save-Model $model
+ } finally {
+  $state.ForceStimulus=$false
+ }
  if($Action -eq 'program' -and !(Test-BitstreamFresh $model)){
   Update-State
   Set-Status (T 'HintProgramStale') 'error'
@@ -431,7 +518,7 @@ function Start-Action([string]$Action){
  if($Action -eq 'simulate' -and $model.Language -eq 'verilog' -and !$model.WaveFile){
   $runProject=New-VerilogRunProject $model
  }
- $state.Result=[pscustomobject]@{Action=$Action;ProjectFile=$model.File;RunProject=$runProject;Bitstream=$model.Bitstream}
+ $state.Result=[pscustomobject]@{Action=$Action;ProjectFile=$model.File;RunProject=$runProject;Bitstream=$model.Bitstream;Testbench=$model.DrawnTestbench}
  $ui.Window.Close()
 }
 
@@ -501,6 +588,8 @@ $ui.NewProject.Add_Click({Invoke-Handler {
 $ui.ExitMenu.Add_Click({$ui.Window.Close()})
 
 $ui.Simulate.Add_Click({Invoke-Handler {Start-Action 'simulate'}})
+$ui.DrawInputs.Add_Click({Invoke-Handler {Start-Action 'draw'}})
+$ui.ToTestbench.Add_Click({Invoke-Handler {Start-Action 'testbench'}})
 $ui.Build.Add_Click({Invoke-Handler {Start-Action 'build'}})
 $ui.Program.Add_Click({Invoke-Handler {Start-Action 'program'}})
 
@@ -530,8 +619,11 @@ if($initial -and (Test-File $initial)){
  }
 }
 
+if($LastAction -eq 'testbench' -and $LastExitCode -eq 0){
+ try {Use-DrawnTestbench} catch {}
+}
 if($LastAction -and $LastExitCode -ge 0){
- $suffix=switch($LastAction){'simulate'{'Simulate'}'build'{'Build'}'program'{'Program'}default{$null}}
+ $suffix=switch($LastAction){'simulate'{'Simulate'}'build'{'Build'}'program'{'Program'}'draw'{'Draw'}'testbench'{'Testbench'}default{$null}}
  if($suffix){
   if($LastExitCode -eq 0){Set-Status (T ('Ok'+$suffix)) 'ok'}
   else{Set-Status ((T ('Fail'+$suffix)) -f $LastExitCode) 'error'}

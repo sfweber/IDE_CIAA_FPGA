@@ -48,7 +48,20 @@
     <sys:String x:Key="ErrNoSources">Falta la sección 1: agregue al menos un archivo fuente del diseño.</sys:String>
     <sys:String x:Key="ErrMissingFile">No se encuentra el archivo: {0}</sys:String>
     <sys:String x:Key="ErrTop">Falta la sección 1: el nombre del top-level está vacío o no es válido (letras, números y guion bajo).</sys:String>
-    <sys:String x:Key="ErrNoTest">Falta la sección 2: para simular, agregue el archivo del testbench.</sys:String>
+    <sys:String x:Key="ErrNoTest">Falta la sección 2: para simular, agregue el archivo del testbench, o dibuje las entradas y páselas a testbench.</sys:String>
+    <sys:String x:Key="ErrDrawVhdl">Las entradas dibujadas solo están disponibles para VHDL.</sys:String>
+
+    <sys:String x:Key="StimulusNone">Todavía no se dibujaron. El dibujo se convierte en testbench con «Pasar a testbench».</sys:String>
+    <sys:String x:Key="StimulusPending">{0}: todavía no se pasó a testbench. Simular no usa el dibujo hasta que lo convierta.</sys:String>
+    <sys:String x:Key="StimulusStale">{0}: el dibujo cambió y el testbench {1} quedó desactualizado. Use «Pasar a testbench».</sys:String>
+    <sys:String x:Key="StimulusCurrent">{0}: el testbench cargado ({1}) corresponde al dibujo.</sys:String>
+    <sys:String x:Key="StimulusOther">{0}: está pasado a testbench en {1}, pero ese no es el testbench cargado.</sys:String>
+    <sys:String x:Key="ErrNoDrawing">Todavía no hay entradas dibujadas. Use primero «Dibujar…».</sys:String>
+    <sys:String x:Key="OkTestbench">Testbench generado a partir del dibujo y cargado en la sección 2. Ya puede simular.</sys:String>
+    <sys:String x:Key="FailTestbench">No se pudo generar el testbench (código {0}). Revise los mensajes en la consola.</sys:String>
+    <sys:String x:Key="StimulusVerilog">Solo disponible para VHDL.</sys:String>
+    <sys:String x:Key="OkDraw">Entradas dibujadas guardadas. Para simularlas desde esta ventana, use «Pasar a testbench».</sys:String>
+    <sys:String x:Key="FailDraw">El editor de entradas terminó con un error (código {0}). Revise los mensajes en la consola.</sys:String>
     <sys:String x:Key="ErrTbTop">Falta la sección 2: el nombre del testbench está vacío o no es válido.</sys:String>
     <sys:String x:Key="ErrStopTime">Sección 2: el tiempo de simulación no es válido. Ejemplos: 500ns, 20us, 10ms.</sys:String>
     <sys:String x:Key="ErrNoPcf">Falta la sección 3: para compilar, elija el archivo de asignación de pines (PCF).</sys:String>
@@ -170,6 +183,7 @@
               <RowDefinition Height="Auto"/>
               <RowDefinition Height="Auto"/>
               <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
 
             <TextBlock Grid.Row="0" Grid.Column="0" Style="{StaticResource FieldLabel}" VerticalAlignment="Top" Margin="0,3,8,0"
@@ -191,6 +205,17 @@
             <StackPanel Grid.Row="2" Grid.Column="1" Orientation="Horizontal" Margin="0,8,0,0">
               <TextBox x:Name="StopTime" Width="90" Text="10ms" VerticalContentAlignment="Center"/>
               <TextBlock Text="Ejemplos: 500ns, 20us, 10ms" VerticalAlignment="Center" Margin="10,0,0,0" Foreground="#FF606060"/>
+            </StackPanel>
+
+            <TextBlock Grid.Row="3" Grid.Column="0" Style="{StaticResource FieldLabel}" Margin="0,10,8,0"
+                       Text="Entradas dibujadas:"/>
+            <TextBlock x:Name="StimulusText" Grid.Row="3" Grid.Column="1" VerticalAlignment="Center" Margin="0,10,0,0"
+                       TextWrapping="Wrap" Foreground="#FF606060"/>
+            <StackPanel Grid.Row="3" Grid.Column="2" Margin="0,10,0,0">
+              <Button x:Name="DrawInputs" Content="Dibujar…"
+                      ToolTip="Abre en el navegador una grilla para dibujar las entradas y ver las salidas, sin escribir un testbench."/>
+              <Button x:Name="ToTestbench" Content="Pasar a testbench" Margin="6,6,0,0"
+                      ToolTip="Escribe, junto al fuente, el testbench VHDL equivalente al dibujo y lo carga como testbench del proyecto."/>
             </StackPanel>
           </Grid>
         </GroupBox>

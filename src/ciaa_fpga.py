@@ -221,9 +221,14 @@ def simulate_vhdl(runner: Runner, config: dict, base: Path, output: Path) -> Pat
     # GHW y no VCD: el VCD de GHDL omite las señales de tipo enumerado
     # (por ejemplo, el estado de una máquina de estados).
     wave = output / f"{tb_top}.ghw"
+    extra = []
+    # El editor de formas de onda pide además un VCD, que es texto: de ahí
+    # lee los valores de los puertos para dibujarlos en la página.
+    if simulation.get("vcd_file"):
+        extra.append(f"--vcd={Path(str(simulation['vcd_file'])).name}")
     sim_output = runner.run([
         exe("ghdl"), "-r", "--std=08", workdir, tb_top,
-        "--assert-level=error", f"--stop-time={stop_time}", f"--wave={wave.name}",
+        "--assert-level=error", f"--stop-time={stop_time}", f"--wave={wave.name}", *extra,
     ], cwd=output, description="Simular VHDL")
     runner.sim_end_fs = ghdl_end_time_fs(sim_output) or time_to_fs(stop_time)
     return wave
@@ -294,12 +299,11 @@ def vcd_end_time(wave: Path) -> int | None:
     return last
 
 
-def ghw_signals(wave: Path) -> list[tuple[str, str, str]]:
-    """Señales de un GHW como (instancia, nombre para GTKWave, tipo).
+def ghw_entries(wave: Path) -> list[tuple[tuple[str, ...], str, str, str]]:
+    """Señales y puertos de un GHW como (instancias, clase, nombre, tipo).
 
-    Usa `ghwdump -h`, que se distribuye junto con GHDL. De la instancia
-    superior se toman puertos y señales; de las internas solo las señales,
-    porque sus puertos repiten las señales de la instancia que las contiene.
+    Usa `ghwdump -h`, que se distribuye junto con GHDL. La clase es "signal"
+    o "port-in", "port-out", etc. Devuelve una lista vacía si no se puede leer.
     """
     ghwdump = exe("ghwdump", required=False)
     if not ghwdump:
@@ -313,7 +317,7 @@ def ghw_signals(wave: Path) -> list[tuple[str, str, str]]:
         return []
     if result.returncode != 0:
         return []
-    signals: list[tuple[str, str, str]] = []
+    entries: list[tuple[tuple[str, ...], str, str, str]] = []
     scopes: list[tuple[int, str]] = []
     for raw_line in result.stdout.splitlines():
         depth = len(raw_line) - len(raw_line.lstrip(" "))
@@ -328,12 +332,25 @@ def ghw_signals(wave: Path) -> list[tuple[str, str, str]]:
         if not match or not scopes:
             continue
         kind, name, type_name = match.groups()
+        entries.append((tuple(scope for _, scope in scopes), kind, name, type_name))
+    return entries
+
+
+def ghw_signals(wave: Path) -> list[tuple[str, str, str]]:
+    """Señales de un GHW como (instancia, nombre para GTKWave, tipo).
+
+    De la instancia superior se toman puertos y señales; de las internas solo
+    las señales, porque sus puertos repiten las señales de la instancia que
+    las contiene.
+    """
+    signals: list[tuple[str, str, str]] = []
+    for scopes, kind, name, type_name in ghw_entries(wave):
         if kind != "signal" and len(scopes) > 1:
             continue
         vector = re.search(r"\((\d+)\s+(?:downto|to)\s+(\d+)\)\s*$", type_name)
         if vector:
             name += f"[{vector.group(1)}:{vector.group(2)}]"
-        instance = ".".join(scope for _, scope in scopes)
+        instance = ".".join(scopes)
         signals.append((instance, f"top.{instance}.{name}", type_name))
     return signals
 
@@ -412,6 +429,250 @@ def open_wave(runner: Runner, wave: Path, tb_top: str | None) -> None:
         runner.run(command, description="Abrir diagrama temporal")
     else:
         runner.write(f"No hay visor instalado. Forma de onda guardada en: {wave}")
+
+
+# ---------------------------------------------------------------------------
+# Entradas dibujadas: el archivo de estímulos se convierte en un testbench VHDL
+# y se simula con el mismo mecanismo que un testbench escrito a mano.
+
+BIT_TYPES = {"std_logic": "std_logic", "std_ulogic": "std_logic", "bit": "bit"}
+# Con --std=08, ghwdump nombra los vectores por su tipo base.
+VECTOR_TYPES = {
+    "std_logic_vector": "std_logic_vector", "std_ulogic_vector": "std_logic_vector",
+    "unsigned": "unsigned", "unresolved_unsigned": "unsigned",
+    "signed": "signed", "unresolved_signed": "signed",
+    "bit_vector": "bit_vector",
+}
+MAX_STIMULUS_CYCLES = 1024
+TESTBENCH_LABELS = ("dut", "reloj", "estimulos", "ciclo")
+
+
+def fs_to_time(fs: int, separator: str = "") -> str:
+    """Tiempo en la unidad más grande que lo expresa sin decimales: 20000000 -> '20ns'."""
+    for unit in ("ms", "us", "ns", "ps"):
+        if fs and fs % TIME_UNITS_FS[unit] == 0:
+            return f"{fs // TIME_UNITS_FS[unit]}{separator}{unit}"
+    return f"{fs}{separator}fs"
+
+
+def port_from_ghw(kind: str, name: str, type_name: str) -> dict:
+    direction = kind[len("port-"):]
+    text = type_name.strip()
+    vector = re.fullmatch(r"(\w+)\s*\((\d+)\s+(downto|to)\s+(\d+)\)", text)
+    if vector and vector.group(1) in VECTOR_TYPES:
+        left, right = int(vector.group(2)), int(vector.group(4))
+        return {
+            "name": name, "direction": direction, "width": abs(left - right) + 1, "supported": True,
+            "type": f"{VECTOR_TYPES[vector.group(1)]}({left} {vector.group(3)} {right})",
+        }
+    if text in BIT_TYPES:
+        return {"name": name, "direction": direction, "width": 1, "supported": True, "type": BIT_TYPES[text]}
+    return {"name": name, "direction": direction, "width": 0, "supported": False, "type": text}
+
+
+def design_ports(runner: Runner, config: dict, base: Path, output: Path) -> list[dict]:
+    """Puertos de la entidad superior, leídos por GHDL.
+
+    Se elabora el diseño como si fuera el nivel superior de una simulación de
+    duración cero y se leen los puertos del GHW: así los interpreta el mismo
+    analizador que después simula, y un error de VHDL aparece acá.
+    """
+    if config["language"] != "vhdl":
+        raise IdeError("Las entradas dibujadas solo están disponibles para VHDL.")
+    top = config["top"]
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", top):
+        raise IdeError(f"Entidad superior inválida: {top}")
+    sources = resolve_sources(base, config["sources"], "diseño")
+    work = output / "ghdl_puertos"
+    work.mkdir()
+    workdir = f"--workdir={work.name}"
+    runner.run([exe("ghdl"), "-i", "--std=08", workdir, *[str(path) for path in sources]], cwd=output, description="Importar el diseño")
+    runner.run([exe("ghdl"), "-m", "--std=08", workdir, top], cwd=output, description="Elaborar el diseño")
+    wave = output / "puertos.ghw"
+    runner.run([
+        exe("ghdl"), "-r", "--std=08", workdir, top, "--stop-time=0ns", f"--wave={wave.name}",
+    ], cwd=output, description="Leer los puertos del diseño")
+    ports = [
+        port_from_ghw(kind, name, type_name)
+        for scopes, kind, name, type_name in ghw_entries(wave)
+        if len(scopes) == 1 and kind.startswith("port-")
+    ]
+    if not ports:
+        raise IdeError(f"No se encontraron puertos en la entidad {top} (o falta ghwdump, que se instala con GHDL).")
+    return ports
+
+
+def stimulus_cell(value: object, width: int, port: str, cycle: int) -> str:
+    """Valor de una entrada en un ciclo, como texto binario del ancho del puerto."""
+    if isinstance(value, bool):
+        value = int(value)
+    if isinstance(value, int):
+        if value < 0 or value >= 2 ** width:
+            raise IdeError(f"Estímulos: el valor {value} de '{port}' en el ciclo {cycle} no entra en {width} bit(s).")
+        return format(value, f"0{width}b")
+    text = str(value).strip()
+    if not re.fullmatch(r"[01]+", text) or len(text) > width:
+        raise IdeError(f"Estímulos: el valor '{text}' de '{port}' en el ciclo {cycle} no es un binario de hasta {width} bit(s).")
+    return text.rjust(width, "0")
+
+
+def load_stimulus(path: Path, ports: list[dict]) -> tuple[dict, list[str]]:
+    """Lee el archivo de estímulos y lo ajusta a los puertos actuales del diseño.
+
+    Devuelve los estímulos normalizados y los avisos. Una entrada del archivo
+    que ya no existe en el diseño se descarta; una entrada del diseño que el
+    archivo no nombra vale 0; una secuencia más corta que la cantidad de
+    ciclos mantiene su último valor.
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise IdeError(f"No se pudo leer el archivo de estímulos {path}: {error}") from error
+    if not isinstance(data, dict):
+        raise IdeError(f"El archivo de estímulos {path} no tiene el formato esperado.")
+    period_fs = time_to_fs(str(data.get("period", "")))
+    if not period_fs:
+        raise IdeError("Estímulos: 'period' debe ser un tiempo como 20ns o 1us.")
+    cycles = data.get("cycles")
+    if not isinstance(cycles, int) or isinstance(cycles, bool) or not 1 <= cycles <= MAX_STIMULUS_CYCLES:
+        raise IdeError(f"Estímulos: 'cycles' debe ser un entero entre 1 y {MAX_STIMULUS_CYCLES}.")
+    inputs = {port["name"].lower(): port for port in ports if port["direction"] == "in"}
+    clock = data.get("clock") or None
+    if clock is not None:
+        clock = str(clock).lower()
+        if clock not in inputs:
+            raise IdeError(f"Estímulos: el reloj '{clock}' no es una entrada del diseño.")
+        if inputs[clock]["width"] != 1:
+            raise IdeError(f"Estímulos: el reloj '{clock}' debe ser una entrada de un bit.")
+        if period_fs % 2:
+            raise IdeError("Estímulos: el período del reloj debe poder dividirse en dos mitades iguales.")
+    given = {str(key).lower(): value for key, value in (data.get("inputs") or {}).items()}
+    warnings = [
+        f"la entrada '{name}' del archivo de estímulos ya no existe en el diseño; se ignora."
+        for name in given if name not in inputs
+    ]
+    if clock and clock in given:
+        warnings.append(f"'{clock}' está marcada como reloj; se ignoran sus valores dibujados.")
+    values: dict[str, list[str]] = {}
+    for name, port in inputs.items():
+        if name == clock:
+            continue
+        raw = given.get(name, [])
+        if isinstance(raw, str):
+            raw = list(raw.strip()) if port["width"] == 1 else [raw]
+        if not isinstance(raw, list):
+            raise IdeError(f"Estímulos: los valores de '{name}' deben ser una lista.")
+        if name not in given:
+            warnings.append(f"la entrada '{name}' no tiene valores dibujados; vale 0 en toda la simulación.")
+        cells = [stimulus_cell(value, port["width"], name, index) for index, value in enumerate(raw[:cycles])]
+        last = cells[-1] if cells else "0" * port["width"]
+        values[name] = cells + [last] * (cycles - len(cells))
+    return {"clock": clock, "period_fs": period_fs, "cycles": cycles, "inputs": values}, warnings
+
+
+def vhdl_literal(bits: str) -> str:
+    return f"'{bits}'" if len(bits) == 1 else f'"{bits}"'
+
+
+def generate_testbench(top: str, tb_top: str, ports: list[dict], stimulus: dict) -> str:
+    """Testbench VHDL equivalente a las entradas dibujadas.
+
+    Tiempos: cada columna dibujada es un ciclo. Con reloj, el reloj vale 0 al
+    comienzo del ciclo, sube a la mitad y baja al final; las entradas cambian
+    al comienzo del ciclo, es decir en el flanco de bajada, lejos del flanco
+    de subida. Sin reloj, cada columna dura un período.
+    """
+    names = {port["name"].lower() for port in ports}
+    clash = sorted(names & {*TESTBENCH_LABELS, tb_top.lower()})
+    if clash:
+        raise IdeError("El testbench generado usa estos nombres, que el diseño ya ocupa en sus puertos: " + ", ".join(clash))
+    clock, period, cycles, values = stimulus["clock"], stimulus["period_fs"], stimulus["cycles"], stimulus["inputs"]
+    lines = [
+        "-- Testbench generado a partir de las entradas dibujadas. No editar:",
+        "-- se vuelve a generar en cada simulacion.",
+        "library ieee;",
+        "use ieee.std_logic_1164.all;",
+    ]
+    if any(port["type"].startswith(("unsigned", "signed")) for port in ports):
+        lines.append("use ieee.numeric_std.all;")
+    lines += ["", f"entity {tb_top} is", "end entity;", "", f"architecture dibujado of {tb_top} is"]
+    for port in ports:
+        name = port["name"]
+        if name.lower() == clock:
+            initial = " := '0'"
+        elif name.lower() in values:
+            initial = f" := {vhdl_literal(values[name.lower()][0])}"
+        else:
+            initial = ""
+        lines.append(f"  signal {name} : {port['type']}{initial};")
+    lines += ["begin", "", f"  dut : entity work.{top}", "    port map ("]
+    lines.append(",\n".join(f"      {port['name']} => {port['name']}" for port in ports))
+    lines += ["    );", ""]
+    if clock:
+        half = fs_to_time(period // 2, " ")
+        lines += [
+            f"  -- Reloj: periodo de {fs_to_time(period, ' ')}, flanco de subida a la mitad de cada ciclo.",
+            "  reloj : process",
+            "  begin",
+            f"    for ciclo in 1 to {cycles} loop",
+            f"      {clock} <= '0';",
+            f"      wait for {half};",
+            f"      {clock} <= '1';",
+            f"      wait for {half};",
+            "    end loop;",
+            f"    {clock} <= '0';",
+            "    wait;",
+            "  end process;",
+            "",
+        ]
+    lines += [
+        "  -- Entradas: cambian al comienzo de cada ciclo" + (" (flanco de bajada del reloj)." if clock else "."),
+        "  estimulos : process",
+        "  begin",
+    ]
+    step = fs_to_time(period, " ")
+    for cycle in range(cycles):
+        lines.append(f"    -- ciclo {cycle} (t = {fs_to_time(cycle * period, ' ') if cycle else '0'})")
+        for name, cells in values.items():
+            if cycle == 0 or cells[cycle] != cells[cycle - 1]:
+                lines.append(f"    {name} <= {vhdl_literal(cells[cycle])};")
+        lines.append(f"    wait for {step};")
+    lines += ["    wait;", "  end process;", "", "end architecture;", ""]
+    return "\n".join(lines)
+
+
+def drawn_testbench(runner: Runner, config: dict, base: Path, output: Path) -> tuple[str, str, int]:
+    """Genera el testbench de simulation.stimulus. Devuelve (texto, entidad, duración en fs)."""
+    stimulus_file = project_path(base, str(config.get("simulation", {}).get("stimulus", "")))
+    if not stimulus_file.is_file():
+        raise IdeError(f"No existe el archivo de estímulos: {stimulus_file}")
+    ports = design_ports(runner, config, base, output)
+    unsupported = [f"{port['name']} ({port['type']})" for port in ports if not port["supported"]]
+    if unsupported:
+        raise IdeError(
+            "Las entradas dibujadas admiten puertos std_logic, std_logic_vector, unsigned y signed. "
+            "No se admiten: " + ", ".join(unsupported)
+        )
+    stimulus, warnings = load_stimulus(stimulus_file, ports)
+    for warning in warnings:
+        runner.write("AVISO: " + warning)
+    tb_top = f"{config['top']}_tb_dibujado"
+    text = generate_testbench(config["top"], tb_top, ports, stimulus)
+    return text, tb_top, stimulus["period_fs"] * stimulus["cycles"]
+
+
+def with_drawn_simulation(runner: Runner, config: dict, base: Path, output: Path) -> dict:
+    """Si el proyecto define simulation.stimulus, devuelve el proyecto con el testbench generado."""
+    simulation = config.get("simulation", {})
+    if not simulation.get("stimulus"):
+        return config
+    text, tb_top, duration_fs = drawn_testbench(runner, config, base, output)
+    tb_file = output / f"{tb_top}.vhd"
+    tb_file.write_text(text, encoding="ascii")
+    runner.write(f"Testbench generado a partir de las entradas dibujadas: {tb_file}")
+    result = dict(config)
+    result["simulation"] = {**simulation, "sources": [str(tb_file)], "top": tb_top, "stop_time": fs_to_time(duration_fs)}
+    return result
 
 
 def synthesize(runner: Runner, config: dict, base: Path, output: Path) -> Path:
@@ -691,8 +952,14 @@ def show_synthesis_report(report: Path, bitstream: Path, will_program: bool, ask
 
 def create_output(name: str) -> Path:
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", name)
-    output = BUILD_ROOT / safe / datetime.now().strftime("%Y%m%d_%H%M%S")
-    output.mkdir(parents=True, exist_ok=False)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    output = BUILD_ROOT / safe / stamp
+    attempt = 1
+    # Dos ejecuciones en el mismo segundo no comparten carpeta.
+    while output.exists():
+        attempt += 1
+        output = BUILD_ROOT / safe / f"{stamp}_{attempt}"
+    output.mkdir(parents=True)
     return output
 
 
@@ -701,8 +968,8 @@ def build_project(project: str, simulate: bool | None, view: bool | None, progra
     simulation = config.get("simulation", {})
     do_simulate = bool(simulation.get("enabled", False)) if simulate is None else simulate
     do_view = bool(simulation.get("open_viewer", True)) if view is None else view
-    if do_simulate and not simulation.get("sources"):
-        raise IdeError("Se pidió simular, pero el proyecto no define simulation.sources.")
+    if do_simulate and not (simulation.get("sources") or simulation.get("stimulus")):
+        raise IdeError("Se pidió simular, pero el proyecto no define simulation.sources ni simulation.stimulus.")
     output = create_output(config["name"])
     runner = Runner(output / "execution.log")
     try:
@@ -710,6 +977,8 @@ def build_project(project: str, simulate: bool | None, view: bool | None, progra
         runner.write(f"Salida: {output}")
         wave = None
         if do_simulate:
+            config = with_drawn_simulation(runner, config, base, output)
+            simulation = config.get("simulation", {})
             if config["language"] == "vhdl":
                 wave = simulate_vhdl(runner, config, base, output)
             else:
@@ -741,16 +1010,98 @@ def build_project(project: str, simulate: bool | None, view: bool | None, progra
 def simulate_only(project: str, view: bool) -> Path | None:
     config, base = load_project(project)
     simulation = config.get("simulation", {})
-    if not simulation.get("sources"):
-        raise IdeError("El proyecto no define testbench.")
+    if not (simulation.get("sources") or simulation.get("stimulus")):
+        raise IdeError("El proyecto no define testbench ni entradas dibujadas.")
     output = create_output(config["name"] + "_simulation")
     runner = Runner(output / "execution.log")
     try:
+        config = with_drawn_simulation(runner, config, base, output)
+        simulation = config.get("simulation", {})
         wave = simulate_vhdl(runner, config, base, output) if config["language"] == "vhdl" else simulate_verilog(runner, config, base, output)
         runner.write("SIMULACIÓN APROBADA.")
         if wave and view:
             open_wave(runner, wave, simulation.get("top"))
         return wave
+    finally:
+        runner.close()
+
+
+def list_ports(project: str, json_file: str | None) -> list[dict]:
+    """Muestra los puertos del diseño; con json_file, además los guarda para la interfaz."""
+    config, base = load_project(project)
+    output = create_output(config["name"] + "_puertos")
+    runner = Runner(output / "execution.log")
+    try:
+        ports = design_ports(runner, config, base, output)
+        runner.write("\n== Puertos ==")
+        for port in ports:
+            note = "" if port["supported"] else "  (tipo no admitido para dibujar)"
+            runner.write(f"{port['direction']:7} {port['name']:20} {port['type']}{note}")
+        if json_file:
+            Path(json_file).write_text(json.dumps({"top": config["top"], "ports": ports}, indent=1), encoding="utf-8")
+        return ports
+    finally:
+        runner.close()
+
+
+GENERATED_HEADER_LINES = 2
+DRAWING_MARK = "-- dibujo: "
+DURATION_MARK = "-- duracion: "
+SIGNATURE_MARK = "-- firma: "
+
+
+def sign_testbench(text: str, stimulus_file: Path, duration_fs: int) -> str:
+    """Cambia el encabezado del testbench generado por el de un archivo que queda junto al fuente.
+
+    "dibujo" es el SHA-256 del archivo de estímulos: permite saber si el dibujo
+    cambió después de generar el testbench. "firma" es el SHA-256 del resto del
+    texto: permite saber si el testbench se modificó a mano.
+    """
+    body = "\n".join(text.split("\n")[GENERATED_HEADER_LINES:])
+    header = [
+        f"-- Testbench generado a partir de las entradas dibujadas ({stimulus_file.name}).",
+        '-- Se reemplaza cada vez que se usa "Pasar a testbench". Para modificarlo a',
+        "-- mano, guardelo antes con otro nombre.",
+        DRAWING_MARK + hashlib.sha256(stimulus_file.read_bytes()).hexdigest(),
+        DURATION_MARK + fs_to_time(duration_fs),
+        SIGNATURE_MARK + hashlib.sha256(body.encode("ascii")).hexdigest(),
+    ]
+    return "\n".join(header) + "\n" + body
+
+
+def testbench_edited(path: Path) -> bool:
+    """Indica si el archivo no es un testbench generado intacto."""
+    try:
+        text = path.read_bytes().decode("ascii").replace("\r\n", "\n")
+    except (OSError, UnicodeDecodeError):
+        return True
+    lines = text.split("\n")
+    for index, line in enumerate(lines[:10]):
+        if line.startswith(SIGNATURE_MARK):
+            body = "\n".join(lines[index + 1:])
+            return hashlib.sha256(body.encode("ascii")).hexdigest() != line[len(SIGNATURE_MARK):].strip()
+    return True
+
+
+def write_testbench(project: str, destination: str) -> Path:
+    """Escribe el testbench de las entradas dibujadas, sin simular."""
+    config, base = load_project(project)
+    if not config.get("simulation", {}).get("stimulus"):
+        raise IdeError("El proyecto no define simulation.stimulus.")
+    output = create_output(config["name"] + "_testbench")
+    runner = Runner(output / "execution.log")
+    try:
+        text, _, duration_fs = drawn_testbench(runner, config, base, output)
+        stimulus_file = project_path(base, str(config["simulation"]["stimulus"]))
+        text = sign_testbench(text, stimulus_file, duration_fs)
+        target = Path(destination).expanduser().resolve()
+        if target.is_file() and testbench_edited(target):
+            backup = target.with_name(target.name + ".bak")
+            shutil.copyfile(target, backup)
+            runner.write(f"AVISO: el testbench anterior estaba modificado a mano. Se guardó una copia en: {backup}")
+        target.write_text(text, encoding="ascii", newline="\n")
+        runner.write(f"Testbench escrito en: {target}")
+        return target
     finally:
         runner.close()
 
@@ -841,6 +1192,16 @@ def parser() -> argparse.ArgumentParser:
     sim.add_argument("--view", action="store_true")
     prog = commands.add_parser("program", help="programar un .bin existente")
     prog.add_argument("bitstream")
+    ports = commands.add_parser("ports", help="listar los puertos del diseño VHDL")
+    ports.add_argument("project")
+    ports.add_argument("--json", dest="json_file", help="guardar los puertos en este archivo JSON")
+    testbench = commands.add_parser("testbench", help="escribir el testbench de las entradas dibujadas, sin simular")
+    testbench.add_argument("project")
+    testbench.add_argument("--out", required=True, help="archivo .vhd de destino")
+    draw = commands.add_parser("draw", help="dibujar las entradas en el navegador y simular")
+    draw.add_argument("project")
+    draw.add_argument("--no-browser", action="store_true", help="no abrir el navegador; solo mostrar la dirección")
+    draw.add_argument("--port", type=int, default=0, help="puerto local (por defecto, uno libre)")
     return result
 
 
@@ -855,6 +1216,14 @@ def main() -> int:
             build_project(args.project, args.simulate, args.view, args.program)
         elif args.command == "simulate":
             simulate_only(args.project, args.view)
+        elif args.command == "ports":
+            list_ports(args.project, args.json_file)
+        elif args.command == "testbench":
+            write_testbench(args.project, args.out)
+        elif args.command == "draw":
+            sys.dont_write_bytecode = True  # sin __pycache__ en la carpeta del programa
+            import editor_ondas
+            editor_ondas.serve(sys.modules[__name__], args.project, not args.no_browser, args.port)
         elif args.command == "program":
             bitstream = Path(args.bitstream).expanduser().resolve()
             if not bitstream.is_file():

@@ -138,7 +138,7 @@ try {
   # salida a la vista en esta consola y la ventana vuelve con el resultado.
   $assistant=Join-Path $PSScriptRoot 'seleccionar_diseno.ps1'
   $ide=Join-Path $root 'src\ciaa_fpga.py'
-  $titles=@{simulate='Simular';build='Compilar';program='Programar'}
+  $titles=@{simulate='Simular';build='Compilar';program='Programar';draw='Dibujar entradas';testbench='Pasar a testbench'}
   $lastAction=''
   $lastCode=-1
   while($true){
@@ -150,6 +150,8 @@ try {
     'simulate' {@('simulate',$selection[0].RunProject,'--view')}
     'build'    {@('build',$selection[0].ProjectFile,'--no-simulate','--no-view')}
     'program'  {@('program',$selection[0].Bitstream)}
+    'draw'     {@('draw',$selection[0].ProjectFile)}
+    'testbench' {@('testbench',$selection[0].ProjectFile,'--out',$selection[0].Testbench)}
    }
    Write-Host "`n=== $($titles[$action]) ===" -ForegroundColor Cyan
    Write-Host 'La ventana del asistente vuelve a abrirse al terminar.' -ForegroundColor DarkGray

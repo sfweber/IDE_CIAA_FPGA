@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dibujar entradas · IDE CIAA FPGA</title>
+<style>
+  :root {
+    --ink: #1f2937; --muted: #5b6472; --line: #d7dbe2; --paper: #ffffff; --desk: #f3f4f6;
+    --accent: #1f5fbf; --ok: #166534; --bad: #b3261e;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--desk); color: var(--ink); font: 14px/1.4 "Segoe UI", system-ui, sans-serif; }
+  header { display: flex; align-items: baseline; gap: 12px; padding: 12px 20px; background: var(--paper); border-bottom: 1px solid var(--line); }
+  header h1 { margin: 0; font-size: 17px; font-weight: 600; }
+  header .top { font-family: Consolas, "Cascadia Mono", monospace; color: var(--accent); font-size: 15px; }
+  header .spacer { flex: 1; }
+  main { padding: 16px 20px 28px; max-width: 1500px; }
+  button { font: inherit; padding: 6px 14px; border: 1px solid #b8bfca; border-radius: 4px; background: #fafbfc; color: var(--ink); cursor: pointer; }
+  button:hover { background: #eef1f5; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.primary:hover { background: #194f9f; }
+  .controls { display: flex; flex-wrap: wrap; align-items: end; gap: 14px 18px; padding: 12px 14px; background: var(--paper); border: 1px solid var(--line); border-radius: 6px; }
+  .controls label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--muted); }
+  .controls label.inline { flex-direction: row; align-items: center; gap: 6px; font-size: 13px; color: var(--ink); padding-bottom: 6px; }
+  .controls input[type=text], .controls input[type=number], .controls select { font: inherit; color: var(--ink); padding: 5px 7px; border: 1px solid #b8bfca; border-radius: 4px; background: #fff; }
+  .controls input[type=text] { width: 90px; }
+  .controls input[type=number] { width: 76px; }
+  .controls input.invalid { border-color: var(--bad); background: #fdf1f0; }
+  .controls .spacer { flex: 1; }
+  .status { margin: 10px 2px; min-height: 20px; font-weight: 600; }
+  .status.ok { color: var(--ok); }
+  .status.error { color: var(--bad); }
+  .status.busy { color: var(--muted); }
+  .notes { margin: 0 2px 10px; color: #92400e; }
+  .problem { margin: 12px 0; padding: 12px 14px; background: #fdf1f0; border: 1px solid #f0c4c0; border-radius: 6px; }
+  .problem h2 { margin: 0 0 6px; font-size: 14px; color: var(--bad); }
+  .problem pre { margin: 8px 0; padding: 10px; background: #fff; border: 1px solid #f0c4c0; border-radius: 4px; overflow: auto; max-height: 260px; font: 12px/1.45 Consolas, "Cascadia Mono", monospace; white-space: pre; }
+  .sheet { display: flex; background: var(--paper); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  .labels { flex: none; width: 190px; padding-top: 28px; border-right: 1px solid var(--line); background: #fafbfc; }
+  .label { height: 46px; padding: 6px 12px; border-bottom: 1px solid #eef0f3; display: flex; flex-direction: column; justify-content: center; overflow: hidden; }
+  .label .name { font-family: Consolas, "Cascadia Mono", monospace; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .label .note { font-size: 11px; color: var(--muted); }
+  .label.in .name { color: #1f5fbf; }
+  .label.out .name { color: #b3261e; }
+  .label.clock .name { color: #4b5563; }
+  .label.bad .name { color: #9aa3af; }
+  .scroll { flex: 1; overflow-x: auto; }
+  canvas { display: block; cursor: crosshair; touch-action: none; }
+  .help { margin: 10px 2px 0; color: var(--muted); font-size: 13px; }
+  details { margin-top: 16px; background: var(--paper); border: 1px solid var(--line); border-radius: 6px; }
+  summary { padding: 10px 14px; cursor: pointer; font-weight: 600; }
+  details pre { margin: 0; padding: 12px 14px; border-top: 1px solid var(--line); overflow: auto; max-height: 460px; font: 12px/1.5 Consolas, "Cascadia Mono", monospace; }
+  .file { margin: 14px 2px 0; color: var(--muted); font-size: 12px; }
+  .bye { margin: 60px auto; max-width: 520px; font-size: 16px; text-align: center; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Dibujar entradas</h1>
+  <span class="top" id="top"></span>
+  <span class="spacer"></span>
+  <button id="reload" title="Vuelve a leer los puertos después de cambiar el VHDL">Volver a leer el diseño</button>
+  <button id="close" class="primary">Guardar y cerrar</button>
+</header>
+<main>
+  <div class="status" id="status" role="status"></div>
+  <div class="notes" id="notes" hidden></div>
+  <div class="problem" id="problem" hidden>
+    <h2 id="problemTitle"></h2>
+    <pre id="problemLog" hidden></pre>
+    <button id="reload2">Volver a leer el diseño</button>
+  </div>
+
+  <div id="editor" hidden>
+    <div class="controls">
+      <label>Reloj
+        <select id="clock"></select>
+      </label>
+      <label>Período (un ciclo)
+        <input type="text" id="period" value="20ns" spellcheck="false">
+      </label>
+      <label>Ciclos
+        <input type="number" id="cycles" min="1" max="1024" value="16">
+      </label>
+      <label>Vectores en
+        <select id="radix">
+          <option value="bin">binario</option>
+          <option value="hex">hexadecimal</option>
+          <option value="dec">decimal</option>
+        </select>
+      </label>
+      <label>Ancho del ciclo
+        <input type="range" id="zoom" min="8" max="120" value="48">
+      </label>
+      <span class="spacer"></span>
+      <label class="inline"><input type="checkbox" id="auto" checked> Simular al dibujar</label>
+      <button id="simulate" class="primary">Simular</button>
+      <button id="viewer" title="Abre la última simulación en GTKWave, con las señales internas del diseño">Ver señales internas…</button>
+    </div>
+
+    <div class="sheet">
+      <div class="labels" id="labels"></div>
+      <div class="scroll"><canvas id="waves"></canvas></div>
+    </div>
+    <p class="help">
+      Clic en una entrada de un bit: cambia entre 0 y 1; arrastrando se pinta un tramo.
+      Clic en un vector: se escribe el valor, que vale hasta el próximo cambio.
+      Con reloj, las entradas cambian en el flanco de bajada; la línea punteada marca el flanco de subida.
+      Las salidas se dibujan al simular.
+    </p>
+
+    <details>
+      <summary>Testbench generado a partir del dibujo</summary>
+      <pre id="testbench">Todavía no se simuló.</pre>
+    </details>
+    <p class="file">Estímulos: <span id="file"></span></p>
+  </div>
+</main>
+<script src="editor_ondas.js"></script>
+</body>
+</html>

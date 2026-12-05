@@ -56,6 +56,47 @@ Aunque la FPGA física es HX4K, la base de datos de nextpnr la selecciona como v
 - En VHDL, `stop_time` limita la duración y se genera un GHW automáticamente (incluye las señales de tipo enumerado, como el estado de una máquina de estados).
 - En Verilog, `wave_file` debe coincidir con el nombre usado por `$dumpfile`.
 
+## Entradas dibujadas (solo VHDL)
+
+En lugar de un testbench escrito, `simulation.stimulus` nombra un archivo de estímulos. El programa lee los puertos del diseño, genera el testbench (`<top>_tb_dibujado`) dentro de la carpeta de salida y lo simula. Si `stimulus` está definido, se usa en lugar de `sources`, `top` y `stop_time`.
+
+```json
+"simulation": {
+  "enabled": true,
+  "stimulus": "contador.estimulos.json",
+  "open_viewer": true
+}
+```
+
+Archivo de estímulos:
+
+```json
+{
+  "version": 1,
+  "top": "contador",
+  "clock": "clk",
+  "period": "20ns",
+  "cycles": 16,
+  "inputs": {
+    "reset": "10",
+    "habilitar": "0111",
+    "carga": [3, "1111", 0]
+  }
+}
+```
+
+- Cada posición es un ciclo de duración `period`. `cycles` es la cantidad de ciclos (hasta 1024).
+- `clock` es la entrada de reloj, o `null` en un circuito combinacional. El reloj vale 0 al comienzo de cada ciclo, sube a la mitad y baja al final. Las demás entradas cambian al comienzo del ciclo, en el flanco de bajada.
+- Una entrada de un bit se escribe como texto de ceros y unos. Un vector se escribe como lista, con cada valor en binario o como número entero.
+- Una secuencia más corta que `cycles` mantiene su último valor. Una entrada que el archivo no nombra vale 0. Una entrada del archivo que ya no existe en el diseño se ignora, con un aviso.
+- Se admiten puertos `std_logic`, `std_logic_vector`, `unsigned` y `signed`.
+
+Para dibujar: `draw <proyecto>` abre en el navegador una página local (solo en `127.0.0.1`) con una fila por puerto. Las entradas se dibujan con el mouse, las salidas aparecen al simular, y la página guarda el archivo de estímulos junto al proyecto y anota `simulation.stimulus` en él. La consola tiene que quedar abierta mientras se dibuja.
+
+Por consola: `ports <proyecto>` lista los puertos del diseño (`--json <archivo>` los guarda) y `testbench <proyecto> --out <archivo.vhd>` escribe el testbench sin simular.
+
+En el asistente de Windows, «Simular» usa siempre el testbench cargado. El dibujo se convierte en testbench con el botón «Pasar a testbench», que escribe `<top>_tb_dibujado.vhd` junto al fuente (con el comando `testbench`) y lo carga en la sección 2. El encabezado de ese archivo guarda el SHA-256 del archivo de estímulos (`-- dibujo:`), la duración (`-- duracion:`) y una firma del resto del texto (`-- firma:`). Con el primero, la ventana avisa si el dibujo cambió después de convertirlo. Con la firma, si el archivo se modificó a mano, antes de reemplazarlo se guarda una copia con extensión `.bak`.
+
 ## Varias fuentes e inclusiones
 
 ```json
