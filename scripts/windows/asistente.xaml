@@ -58,6 +58,11 @@
     <sys:String x:Key="StimulusOther">{0}: está pasado a testbench en {1}, pero ese no es el testbench cargado.</sys:String>
     <sys:String x:Key="ErrNoDrawing">Todavía no hay entradas dibujadas. Use primero «Dibujar…».</sys:String>
     <sys:String x:Key="OkTestbench">Testbench generado a partir del dibujo y cargado en la sección 2. Ya puede simular.</sys:String>
+    <sys:String x:Key="FilterVwf">Formas de onda de Quartus (*.vwf)|*.vwf</sys:String>
+    <sys:String x:Key="DlgVwf">Elegir el archivo VWF de Quartus con las entradas</sys:String>
+    <sys:String x:Key="OkVwf">Testbench generado a partir del VWF y cargado en la sección 2. Ya puede simular. Los avisos, si hubo, están en la consola.</sys:String>
+    <sys:String x:Key="FailVwf">No se pudo convertir el VWF (código {0}). El motivo está en la consola.</sys:String>
+    <sys:String x:Key="ErrVwfVhdl">La importación de VWF solo está disponible para VHDL.</sys:String>
     <sys:String x:Key="FailTestbench">No se pudo generar el testbench (código {0}). Revise los mensajes en la consola.</sys:String>
     <sys:String x:Key="StimulusVerilog">Solo disponible para VHDL.</sys:String>
     <sys:String x:Key="OkDraw">Entradas dibujadas guardadas. Para simularlas desde esta ventana, use «Pasar a testbench».</sys:String>
@@ -194,6 +199,8 @@
             <StackPanel Grid.Row="0" Grid.Column="2">
               <Button x:Name="AddTest" Content="Agregar…"/>
               <Button x:Name="RemoveTest" Content="Quitar" Margin="6,6,0,0"/>
+              <Button x:Name="ImportVwf" Content="Importar VWF…" Margin="6,6,0,0"
+                      ToolTip="Convierte un archivo VWF de Quartus en un testbench VHDL con los mismos tiempos y lo carga como testbench del proyecto."/>
             </StackPanel>
 
             <TextBlock x:Name="TbTopLabel" Grid.Row="1" Grid.Column="0" Style="{StaticResource FieldLabel}" Margin="0,8,8,0"

@@ -137,6 +137,8 @@
   var model = { top: '', ports: [], clock: null, period: '20ns', cycles: 16, inputs: {} };
   var view = { cell: 48, radix: 'bin', rows: [], hover: null, drag: null };
   var sim = { waves: null, endFs: 0, stale: true, busy: false, again: false, timer: null, testbench: '' };
+  // exists: el archivo de estimulos ya esta en disco. unsaved: hay cambios que todavia no se guardaron.
+  var file = { exists: false, unsaved: false };
 
   function api(path, body) {
     var options = { method: body === undefined ? 'GET' : 'POST', headers: { 'X-Token': token } };
@@ -405,6 +407,7 @@
   // Algo cambio en lo dibujado: la simulacion queda vieja y, si corresponde, se repite.
   function edited(finished) {
     sim.stale = true;
+    file.unsaved = true;
     draw();
     if (!finished) return;
     if (el('auto').checked) scheduleSimulation();
@@ -429,7 +432,10 @@
     if (sim.busy) { sim.again = true; return; }
     sim.busy = true;
     setStatus('Simulando…', 'busy');
-    api('/api/simulate', { stimulus: buildStimulus(model) }).then(function (result) {
+    // Un dibujo nuevo que nadie toco no se guarda: abrir y cerrar no crea el archivo.
+    var persist = file.exists || file.unsaved;
+    api('/api/simulate', { stimulus: buildStimulus(model), persist: persist }).then(function (result) {
+      if (persist && (result.ok || result.log !== undefined)) { file.exists = true; file.unsaved = sim.again; }
       if (result.ok) {
         sim.waves = result.waves;
         sim.endFs = result.end_fs;
@@ -437,7 +443,7 @@
         sim.stale = sim.again;
         el('testbench').textContent = sim.testbench;
         showProblem('', '');
-        setStatus('Simulado: ' + fsToTime(result.end_fs) + '. Estímulos guardados.', 'ok');
+        setStatus('Simulado: ' + fsToTime(result.end_fs) + (persist ? '. Estímulos guardados.' : '.'), 'ok');
       } else {
         showProblem(result.error || 'La simulación falló.', relevantLog(result.log));
         setStatus('La simulación falló.', 'error');
@@ -479,6 +485,8 @@
       buildRows();
       sim.waves = null;
       sim.stale = true;
+      file.exists = !!state.stimulus_exists;
+      file.unsaved = false;
       draw();
       var notes = (state.warnings || []).slice();
       var bad = state.ports.filter(function (p) { return !p.supported; }).map(function (p) { return p.name + ' (' + p.type + ')'; });
@@ -536,11 +544,17 @@
       };
       if (!inputsValid()) return;
       api('/api/save', { stimulus: buildStimulus(model) }).then(function (result) {
-        if (result.ok) finish(); else setStatus(result.error || 'No se pudo guardar.', 'error');
+        if (result.ok) { file.unsaved = false; finish(); } else setStatus(result.error || 'No se pudo guardar.', 'error');
       });
     });
 
     setInterval(function () { api('/api/ping', {}).catch(function () {}); }, 5000);
+    // Cerrar o recargar la pestaña con cambios sin guardar pide confirmacion.
+    window.addEventListener('beforeunload', function (event) {
+      if (!file.unsaved) return;
+      event.preventDefault();
+      event.returnValue = '';
+    });
     window.addEventListener('pagehide', function () {
       if (navigator.sendBeacon) navigator.sendBeacon('/api/bye?token=' + encodeURIComponent(token));
     });

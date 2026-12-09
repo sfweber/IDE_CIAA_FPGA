@@ -95,7 +95,27 @@ Para dibujar: `draw <proyecto>` abre en el navegador una página local (solo en 
 
 Por consola: `ports <proyecto>` lista los puertos del diseño (`--json <archivo>` los guarda) y `testbench <proyecto> --out <archivo.vhd>` escribe el testbench sin simular.
 
-En el asistente de Windows, «Simular» usa siempre el testbench cargado. El dibujo se convierte en testbench con el botón «Pasar a testbench», que escribe `<top>_tb_dibujado.vhd` junto al fuente (con el comando `testbench`) y lo carga en la sección 2. El encabezado de ese archivo guarda el SHA-256 del archivo de estímulos (`-- dibujo:`), la duración (`-- duracion:`) y una firma del resto del texto (`-- firma:`). Con el primero, la ventana avisa si el dibujo cambió después de convertirlo. Con la firma, si el archivo se modificó a mano, antes de reemplazarlo se guarda una copia con extensión `.bak`.
+En el asistente de Windows, «Simular» usa siempre el testbench cargado. El dibujo se convierte en testbench con el botón «Pasar a testbench», que escribe `<top>_tb_dibujado.vhd` junto al fuente (con el comando `testbench`) y lo carga en la sección 2. El encabezado de ese archivo guarda el SHA-256 del archivo de estímulos (`-- dibujo:`), la duración (`-- duracion:`) y una firma del resto del texto (`-- firma:`). Con el primero, la ventana avisa si el dibujo cambió después de convertirlo. Con la firma, si el archivo se modificó a mano, antes de reemplazarlo se guarda una copia con extensión `.bak` (`.bak2`, `.bak3`… si ya hay una). La ventana muestra el dibujo como al día solo si ese archivo está cargado y la entidad elegida es `<top>_tb_dibujado`.
+
+Si el archivo de estímulos ya no corresponde al diseño (por ejemplo, se renombró el reloj o cambió el ancho de una entrada), el editor lo aparta con extensión `.bak` y abre un dibujo nuevo, con un aviso.
+
+Pruebas de esta lógica: `python -B -m unittest discover -s tests -v` y `node tests/test_grilla.js`, desde la raíz del repositorio.
+
+## Importar VWF de Quartus (solo VHDL)
+
+Un archivo VWF (Vector Waveform File) de Quartus se convierte en un testbench VHDL con los mismos tiempos:
+
+```
+vwf <proyecto> <archivo.vwf> --out <archivo.vhd>
+```
+
+En el asistente de Windows, el botón «Importar VWF…» de la sección 2 pide el archivo, escribe `<top>_tb_vwf.vhd` junto al fuente y lo carga como testbench, con la duración del VWF. El archivo VWF no se modifica ni se copia.
+
+- El testbench tiene un proceso por entrada, con los mismos tramos y las mismas repeticiones que el VWF, sin redondear a ciclos. Un bus se maneja bit por bit, como lo guarda Quartus (`dato[3]`, `dato[2]`…).
+- Las entradas se emparejan por nombre con los puertos de entrada del diseño, sin distinguir mayúsculas. Una entrada del VWF que el diseño no tiene se ignora, con un aviso. Una entrada del diseño que el VWF no trae queda sin valor (`'U'`), con un aviso. Si ninguna coincide, la conversión se cancela.
+- Se admiten los niveles de `std_logic` (`0`, `1`, `X`, `Z`, `U`, `W`, `L`, `H`, `-`). Las salidas del VWF no se usan.
+- El encabezado guarda el SHA-256 del VWF (`-- vwf:`), la duración (`-- duracion:`) y la firma (`-- firma:`), con el mismo uso que en el testbench del dibujo.
+- Diferencia con Quartus: Quartus simula el circuito ya sintetizado, donde los registros arrancan en 0; GHDL simula el fuente VHDL, donde una señal sin valor inicial arranca en `'U'`. Las entradas quedan iguales; una salida puede verse en `U` hasta el primer reset.
 
 ## Varias fuentes e inclusiones
 

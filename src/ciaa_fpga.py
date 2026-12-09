@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 
 
@@ -190,7 +191,8 @@ def time_to_fs(text: str) -> int | None:
     match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(fs|ps|ns|us|ms|sec|min|hr)\s*", text)
     if not match:
         return None
-    return int(float(match.group(1)) * TIME_UNITS_FS[match.group(2)])
+    # Decimal y no float: con float, 4.1 ns da 4099999 fs.
+    return int(Decimal(match.group(1)) * TIME_UNITS_FS[match.group(2)])
 
 
 def ghdl_end_time_fs(sim_output: str) -> int | None:
@@ -641,18 +643,29 @@ def generate_testbench(top: str, tb_top: str, ports: list[dict], stimulus: dict)
     return "\n".join(lines)
 
 
+def check_drawable_ports(ports: list[dict]) -> None:
+    """Los testbench generados (del dibujo o de un VWF) solo saben manejar estos puertos."""
+    unsupported = [f"{port['name']} ({port['type']})" for port in ports if not port["supported"]]
+    if unsupported:
+        raise IdeError(
+            "El testbench generado admite puertos std_logic, std_logic_vector, unsigned y signed. "
+            "No se admiten: " + ", ".join(unsupported)
+        )
+    odd = [port["name"] for port in ports if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", port["name"])]
+    if odd:
+        raise IdeError(
+            "El testbench generado solo admite nombres de puerto con letras sin tilde, dígitos y guion bajo. "
+            "No se admiten: " + ", ".join(odd)
+        )
+
+
 def drawn_testbench(runner: Runner, config: dict, base: Path, output: Path) -> tuple[str, str, int]:
     """Genera el testbench de simulation.stimulus. Devuelve (texto, entidad, duración en fs)."""
     stimulus_file = project_path(base, str(config.get("simulation", {}).get("stimulus", "")))
     if not stimulus_file.is_file():
         raise IdeError(f"No existe el archivo de estímulos: {stimulus_file}")
     ports = design_ports(runner, config, base, output)
-    unsupported = [f"{port['name']} ({port['type']})" for port in ports if not port["supported"]]
-    if unsupported:
-        raise IdeError(
-            "Las entradas dibujadas admiten puertos std_logic, std_logic_vector, unsigned y signed. "
-            "No se admiten: " + ", ".join(unsupported)
-        )
+    check_drawable_ports(ports)
     stimulus, warnings = load_stimulus(stimulus_file, ports)
     for warning in warnings:
         runner.write("AVISO: " + warning)
@@ -963,6 +976,30 @@ def create_output(name: str) -> Path:
     return output
 
 
+def scratch_output(name: str) -> Path:
+    """Carpeta de trabajo fija, que se vacía en cada uso: no suma una carpeta a build/ por corrida."""
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", name)
+    output = BUILD_ROOT / safe / "ultima"
+    try:
+        if output.exists():
+            shutil.rmtree(output)
+        output.mkdir(parents=True)
+        return output
+    except OSError:
+        # Otro programa puede tener abierto un archivo de la corrida anterior.
+        return create_output(name)
+
+
+def backup_path(target: Path) -> Path:
+    """Primer nombre libre para una copia de respaldo: archivo.bak, archivo.bak2, archivo.bak3..."""
+    candidate = target.with_name(target.name + ".bak")
+    number = 1
+    while candidate.exists():
+        number += 1
+        candidate = target.with_name(f"{target.name}.bak{number}")
+    return candidate
+
+
 def build_project(project: str, simulate: bool | None, view: bool | None, program: bool) -> Path:
     config, base = load_project(project)
     simulation = config.get("simulation", {})
@@ -1029,7 +1066,7 @@ def simulate_only(project: str, view: bool) -> Path | None:
 def list_ports(project: str, json_file: str | None) -> list[dict]:
     """Muestra los puertos del diseño; con json_file, además los guarda para la interfaz."""
     config, base = load_project(project)
-    output = create_output(config["name"] + "_puertos")
+    output = scratch_output(config["name"] + "_puertos")
     runner = Runner(output / "execution.log")
     try:
         ports = design_ports(runner, config, base, output)
@@ -1046,23 +1083,25 @@ def list_ports(project: str, json_file: str | None) -> list[dict]:
 
 GENERATED_HEADER_LINES = 2
 DRAWING_MARK = "-- dibujo: "
+VWF_MARK = "-- vwf: "
 DURATION_MARK = "-- duracion: "
 SIGNATURE_MARK = "-- firma: "
 
 
-def sign_testbench(text: str, stimulus_file: Path, duration_fs: int) -> str:
+def sign_testbench(text: str, stimulus_file: Path, duration_fs: int, vwf: bool = False) -> str:
     """Cambia el encabezado del testbench generado por el de un archivo que queda junto al fuente.
 
-    "dibujo" es el SHA-256 del archivo de estímulos: permite saber si el dibujo
+    "dibujo" (o "vwf") es el SHA-256 del archivo de origen: permite saber si
     cambió después de generar el testbench. "firma" es el SHA-256 del resto del
     texto: permite saber si el testbench se modificó a mano.
     """
     body = "\n".join(text.split("\n")[GENERATED_HEADER_LINES:])
+    origin, action = ("un archivo VWF de Quartus", "Importar VWF") if vwf else ("las entradas dibujadas", "Pasar a testbench")
     header = [
-        f"-- Testbench generado a partir de las entradas dibujadas ({stimulus_file.name}).",
-        '-- Se reemplaza cada vez que se usa "Pasar a testbench". Para modificarlo a',
+        f"-- Testbench generado a partir de {origin} ({stimulus_file.name}).",
+        f'-- Se reemplaza cada vez que se usa "{action}". Para modificarlo a',
         "-- mano, guardelo antes con otro nombre.",
-        DRAWING_MARK + hashlib.sha256(stimulus_file.read_bytes()).hexdigest(),
+        (VWF_MARK if vwf else DRAWING_MARK) + hashlib.sha256(stimulus_file.read_bytes()).hexdigest(),
         DURATION_MARK + fs_to_time(duration_fs),
         SIGNATURE_MARK + hashlib.sha256(body.encode("ascii")).hexdigest(),
     ]
@@ -1088,20 +1127,53 @@ def write_testbench(project: str, destination: str) -> Path:
     config, base = load_project(project)
     if not config.get("simulation", {}).get("stimulus"):
         raise IdeError("El proyecto no define simulation.stimulus.")
-    output = create_output(config["name"] + "_testbench")
+    output = scratch_output(config["name"] + "_testbench")
     runner = Runner(output / "execution.log")
     try:
         text, _, duration_fs = drawn_testbench(runner, config, base, output)
         stimulus_file = project_path(base, str(config["simulation"]["stimulus"]))
         text = sign_testbench(text, stimulus_file, duration_fs)
-        target = Path(destination).expanduser().resolve()
-        if target.is_file() and testbench_edited(target):
-            backup = target.with_name(target.name + ".bak")
-            shutil.copyfile(target, backup)
-            runner.write(f"AVISO: el testbench anterior estaba modificado a mano. Se guardó una copia en: {backup}")
-        target.write_text(text, encoding="ascii", newline="\n")
-        runner.write(f"Testbench escrito en: {target}")
-        return target
+        return publish_testbench(runner, text, destination)
+    finally:
+        runner.close()
+
+
+def publish_testbench(runner: Runner, text: str, destination: str) -> Path:
+    """Escribe un testbench generado; si el anterior estaba modificado a mano, antes lo respalda."""
+    target = Path(destination).expanduser().resolve()
+    if target.is_file() and testbench_edited(target):
+        backup = backup_path(target)
+        shutil.copyfile(target, backup)
+        runner.write(f"AVISO: el testbench anterior estaba modificado a mano. Se guardó una copia en: {backup}")
+    target.write_text(text, encoding="ascii", newline="\n")
+    runner.write(f"Testbench escrito en: {target}")
+    return target
+
+
+def write_vwf_testbench(project: str, vwf_file: str, destination: str) -> Path:
+    """Convierte un archivo VWF de Quartus en un testbench VHDL con los mismos tiempos."""
+    import vwf
+
+    config, base = load_project(project)
+    source = Path(vwf_file).expanduser().resolve()
+    if not source.is_file():
+        raise IdeError(f"No existe el archivo VWF: {source}")
+    output = scratch_output(config["name"] + "_vwf")
+    runner = Runner(output / "execution.log")
+    try:
+        ports = design_ports(runner, config, base, output)
+        check_drawable_ports(ports)
+        try:
+            waveform = vwf.parse_vwf(source)
+            tb_top = f"{config['top']}_tb_vwf"
+            text, warnings = vwf.generate_testbench(config["top"], tb_top, ports, waveform)
+        except vwf.VwfError as error:
+            raise IdeError(f"{source.name}: {error}") from error
+        for warning in warnings:
+            runner.write("AVISO: " + warning)
+        runner.write(f"Duración del VWF: {fs_to_time(waveform.duration_fs, ' ')}")
+        text = sign_testbench(text, source, waveform.duration_fs, vwf=True)
+        return publish_testbench(runner, text, destination)
     finally:
         runner.close()
 
@@ -1198,6 +1270,10 @@ def parser() -> argparse.ArgumentParser:
     testbench = commands.add_parser("testbench", help="escribir el testbench de las entradas dibujadas, sin simular")
     testbench.add_argument("project")
     testbench.add_argument("--out", required=True, help="archivo .vhd de destino")
+    from_vwf = commands.add_parser("vwf", help="convertir un archivo VWF de Quartus en testbench VHDL")
+    from_vwf.add_argument("project")
+    from_vwf.add_argument("vwf_file")
+    from_vwf.add_argument("--out", required=True, help="archivo .vhd de destino")
     draw = commands.add_parser("draw", help="dibujar las entradas en el navegador y simular")
     draw.add_argument("project")
     draw.add_argument("--no-browser", action="store_true", help="no abrir el navegador; solo mostrar la dirección")
@@ -1220,6 +1296,9 @@ def main() -> int:
             list_ports(args.project, args.json_file)
         elif args.command == "testbench":
             write_testbench(args.project, args.out)
+        elif args.command == "vwf":
+            sys.dont_write_bytecode = True  # sin __pycache__ en la carpeta del programa
+            write_vwf_testbench(args.project, args.vwf_file, args.out)
         elif args.command == "draw":
             sys.dont_write_bytecode = True  # sin __pycache__ en la carpeta del programa
             import editor_ondas

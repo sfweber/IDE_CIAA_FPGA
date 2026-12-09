@@ -9,9 +9,10 @@ param(
 
 # Asistente de ventana unica. Muestra todos los datos del proyecto, lo guarda
 # junto al archivo del top-level y devuelve la accion elegida:
-#   [pscustomobject]@{Action='simulate'|'build'|'program'|'draw'|'testbench'|'exit'; ProjectFile; RunProject; Bitstream; Testbench}
+#   [pscustomobject]@{Action='simulate'|'build'|'program'|'draw'|'testbench'|'vwf'|'exit'; ProjectFile; RunProject; Bitstream; Testbench; VwfFile}
 # 'draw' abre el editor de entradas dibujadas (pagina local en el navegador).
 # 'testbench' escribe en Testbench el testbench VHDL equivalente al dibujo.
+# 'vwf' escribe en Testbench el testbench VHDL equivalente al archivo VwfFile de Quartus.
 # RunProject es el proyecto a ejecutar: el guardado, salvo en la simulacion Verilog
 # de un testbench sin $dumpfile, donde es uno derivado dentro de build\.
 # No ejecuta las herramientas: eso lo hace bootstrap.ps1, con la salida a la vista.
@@ -131,7 +132,7 @@ $window=[Windows.Markup.XamlReader]::Parse([IO.File]::ReadAllText($xamlFile,[Tex
 $ui=@{Window=$window}
 $controlNames=@(
  'LanguageVhdl','LanguageVerilog','SourcesList','AddSource','RemoveSource','TopLabel','TopCombo',
- 'TestList','AddTest','RemoveTest','TbTopLabel','TbTopCombo','StopTime','StimulusText','DrawInputs','ToTestbench',
+ 'TestList','AddTest','RemoveTest','ImportVwf','TbTopLabel','TbTopCombo','StopTime','StimulusText','DrawInputs','ToTestbench',
  'PcfPath','BrowsePcf','ClearPcf',
  'OpenProject','NewProject','ExitMenu','Simulate','Build','Program',
  'StatusText','HintText','ProjectPathText'
@@ -150,7 +151,8 @@ $state=@{
  LastDir=$null
  Device=$defaultDevice
  Programmer=$defaultProgrammer
- Result=[pscustomobject]@{Action='exit';ProjectFile=$null;RunProject=$null;Bitstream=$null;Testbench=$null}
+ VwfFile=$null
+ Result=[pscustomobject]@{Action='exit';ProjectFile=$null;RunProject=$null;Bitstream=$null;Testbench=$null;VwfFile=$null}
 }
 $pointerFile=Join-Path $Root 'ultimo_proyecto.txt'
 $utf8=New-Object System.Text.UTF8Encoding($false)
@@ -204,6 +206,7 @@ function Update-LanguageLabels{
  $ui.StopTime.IsEnabled=$vhdl
  $ui.DrawInputs.IsEnabled=$vhdl
  $ui.ToTestbench.IsEnabled=$vhdl
+ $ui.ImportVwf.IsEnabled=$vhdl
 }
 
 # Arma el contenido del proyecto a partir de lo que muestra la ventana.
@@ -229,6 +232,8 @@ function Get-Model{
  $stimulusFile=Join-Path $dir $stimulusName
  $drawnTop=$top+'_tb_dibujado'
  $drawnTestbench=Join-Path $dir ($drawnTop+'.vhd')
+ $vwfTop=$top+'_tb_vwf'
+ $vwfTestbench=Join-Path $dir ($vwfTop+'.vhd')
  $useStimulus=($language -eq 'vhdl') -and $state.ForceStimulus
 
  $project=[ordered]@{
@@ -258,6 +263,8 @@ function Get-Model{
   StimulusFile=$stimulusFile
   DrawnTop=$drawnTop
   DrawnTestbench=$drawnTestbench
+  VwfTop=$vwfTop
+  VwfTestbench=$vwfTestbench
   Language=$language
   Top=$top
   Tests=$tests
@@ -286,13 +293,50 @@ function Save-Model($Model){
  Save-Pointer $Model.File
 }
 
-# El bitstream esta al dia si es mas nuevo que los fuentes, el PCF y el proyecto,
-# y la ventana no tiene cambios sin guardar.
+# Lo que define al bitstream: lenguaje, top, fuentes, PCF y dispositivo. El
+# testbench, la duracion de la simulacion y el dibujo no entran.
+function Get-BuildKey([string]$Json){
+ $data=$Json | ConvertFrom-Json
+ return ($data | Select-Object language,top,sources,include_dirs,pcf,device | ConvertTo-Json -Depth 8 -Compress)
+}
+
+# Registro de con que datos se compilo cada proyecto. Vive en build\ del programa,
+# no en la carpeta del alumno.
+function Get-BuildKeyFile($Model){
+ $sha=[Security.Cryptography.SHA256]::Create()
+ try {
+  $bytes=$sha.ComputeHash($utf8.GetBytes($Model.File.ToLowerInvariant()))
+ } finally {
+  $sha.Dispose()
+ }
+ $name=([BitConverter]::ToString($bytes)).Replace('-','').Substring(0,16)
+ return Join-Path $Root ('build\asistente\compilado_'+$name+'.txt')
+}
+
+function Save-BuildKey($Model){
+ try {
+  $file=Get-BuildKeyFile $Model
+  New-Item -ItemType Directory -Path (Split-Path -Parent $file) -Force | Out-Null
+  [IO.File]::WriteAllText($file,(Get-BuildKey $Model.Json),$utf8)
+ } catch {}
+}
+
+# El bitstream esta al dia si es mas nuevo que los fuentes y el PCF y se compilo
+# con los mismos datos de compilacion que muestra la ventana. Cambiar el
+# testbench, la duracion o el dibujo no lo desactualiza. Si no hay registro de
+# la compilacion (bitstream hecho por consola o con una version anterior), vale
+# la regla anterior: mas nuevo que el archivo de proyecto y sin cambios sin guardar.
 function Test-BitstreamFresh($Model){
- if(!$Model -or (Test-Dirty $Model) -or !(Test-File $Model.Bitstream)){return $false}
+ if(!$Model -or !$Model.Pcf -or !(Test-File $Model.Bitstream)){return $false}
  $stamp=(Get-Item -LiteralPath $Model.Bitstream).LastWriteTimeUtc
- $dependencies=@($Model.Sources)+@($Model.File)
- if($Model.Pcf){$dependencies+=@($Model.Pcf)}else{return $false}
+ $dependencies=@($Model.Sources)+@($Model.Pcf)
+ $keyFile=Get-BuildKeyFile $Model
+ if(Test-File $keyFile){
+  if([IO.File]::ReadAllText($keyFile,$utf8) -cne (Get-BuildKey $Model.Json)){return $false}
+ } else {
+  if(Test-Dirty $Model){return $false}
+  $dependencies+=@($Model.File)
+ }
  foreach($dependency in $dependencies){
   if(!(Test-File $dependency)){return $false}
   if((Get-Item -LiteralPath $dependency).LastWriteTimeUtc -gt $stamp){return $false}
@@ -330,21 +374,26 @@ function Get-StimulusNote($Model){
  $mark=Get-TestbenchMark $Model.DrawnTestbench 'dibujo'
  if($mark -ne (Get-Sha256 $Model.StimulusFile)){return @(((T 'StimulusStale') -f $stimulusLeaf,$testbenchLeaf),[Windows.Media.Brushes]::Firebrick)}
  $loaded=@($Model.Tests | Where-Object {$_ -ieq $Model.DrawnTestbench})
- if($loaded.Count){return @(((T 'StimulusCurrent') -f $stimulusLeaf,$testbenchLeaf),[Windows.Media.Brushes]::DarkGreen)}
- return @(((T 'StimulusOther') -f $stimulusLeaf,$testbenchLeaf),[Windows.Media.Brushes]::Firebrick)
+ # Verde solo si ademas la entidad elegida es la del testbench generado.
+ if($loaded.Count -and $Model.TbTop -ieq $Model.DrawnTop){return @(((T 'StimulusCurrent') -f $stimulusLeaf,$testbenchLeaf),[Windows.Media.Brushes]::DarkGreen)}
+ # Con el testbench de un VWF elegido, que el dibujo no sea el cargado no es un problema.
+ $otherColor=if($Model.TbTop -ieq $Model.VwfTop){$gray}else{[Windows.Media.Brushes]::Firebrick}
+ return @(((T 'StimulusOther') -f $stimulusLeaf,$testbenchLeaf),$otherColor)
 }
 
-# Carga en la seccion 2 el testbench generado a partir del dibujo.
-function Use-DrawnTestbench{
- $model=Get-Model
- if(!$model -or !(Test-File $model.DrawnTestbench)){return}
+# Carga en la seccion 2 un testbench generado (a partir del dibujo o de un VWF)
+# y lo deja elegido, con su duracion.
+function Use-GeneratedTestbench([string]$File,[string]$Entity){
+ if(!(Test-File $File)){return}
  $state.Loading=$true
  try {
-  $ui.TestList.Items.Clear()
-  [void]$ui.TestList.Items.Add($model.DrawnTestbench)
+  # Se agrega a la lista sin quitar lo que el alumno ya habia cargado.
+  if(!(@(Get-ListPaths $ui.TestList) | Where-Object {$_ -ieq $File})){
+   [void]$ui.TestList.Items.Add($File)
+  }
   Update-Tops
-  $ui.TbTopCombo.Text=$model.DrawnTop
-  $duration=Get-TestbenchMark $model.DrawnTestbench 'duracion'
+  $ui.TbTopCombo.Text=$Entity
+  $duration=Get-TestbenchMark $File 'duracion'
   if($duration -match $timePattern){$ui.StopTime.Text=$duration}
  } finally {
   $state.Loading=$false
@@ -456,6 +505,10 @@ function Get-ValidationError([string]$Action){
   }
   return $null
  }
+ if($Action -eq 'vwf'){
+  if((Get-Language) -ne 'vhdl'){return T 'ErrVwfVhdl'}
+  return $null
+ }
  if($Action -eq 'simulate'){
   $tests=@(Get-ListPaths $ui.TestList)
   if(!$tests.Count){return T 'ErrNoTest'}
@@ -518,7 +571,8 @@ function Start-Action([string]$Action){
  if($Action -eq 'simulate' -and $model.Language -eq 'verilog' -and !$model.WaveFile){
   $runProject=New-VerilogRunProject $model
  }
- $state.Result=[pscustomobject]@{Action=$Action;ProjectFile=$model.File;RunProject=$runProject;Bitstream=$model.Bitstream;Testbench=$model.DrawnTestbench}
+ $testbench=if($Action -eq 'vwf'){$model.VwfTestbench}else{$model.DrawnTestbench}
+ $state.Result=[pscustomobject]@{Action=$Action;ProjectFile=$model.File;RunProject=$runProject;Bitstream=$model.Bitstream;Testbench=$testbench;VwfFile=$state.VwfFile}
  $ui.Window.Close()
 }
 
@@ -590,6 +644,17 @@ $ui.ExitMenu.Add_Click({$ui.Window.Close()})
 $ui.Simulate.Add_Click({Invoke-Handler {Start-Action 'simulate'}})
 $ui.DrawInputs.Add_Click({Invoke-Handler {Start-Action 'draw'}})
 $ui.ToTestbench.Add_Click({Invoke-Handler {Start-Action 'testbench'}})
+$ui.ImportVwf.Add_Click({Invoke-Handler {
+ $problem=Get-ValidationError 'vwf'
+ if($problem){Set-Status $problem 'error';return}
+ $dialog=New-Object Microsoft.Win32.OpenFileDialog
+ $dialog.Filter=T 'FilterVwf'
+ $dialog.Title=T 'DlgVwf'
+ if($state.LastDir -and (Test-Path -LiteralPath $state.LastDir -PathType Container)){$dialog.InitialDirectory=$state.LastDir}
+ if($dialog.ShowDialog($ui.Window) -ne $true){return}
+ $state.VwfFile=$dialog.FileName
+ Start-Action 'vwf'
+}})
 $ui.Build.Add_Click({Invoke-Handler {Start-Action 'build'}})
 $ui.Program.Add_Click({Invoke-Handler {Start-Action 'program'}})
 
@@ -619,11 +684,24 @@ if($initial -and (Test-File $initial)){
  }
 }
 
-if($LastAction -eq 'testbench' -and $LastExitCode -eq 0){
- try {Use-DrawnTestbench} catch {}
+if(($LastAction -eq 'testbench' -or $LastAction -eq 'vwf') -and $LastExitCode -eq 0){
+ try {
+  $generated=Get-Model
+  if($generated){
+   if($LastAction -eq 'vwf'){Use-GeneratedTestbench $generated.VwfTestbench $generated.VwfTop}
+   else{Use-GeneratedTestbench $generated.DrawnTestbench $generated.DrawnTop}
+  }
+ } catch {}
+}
+# Compilacion exitosa: se anota con que datos se hizo el bitstream.
+if($LastAction -eq 'build' -and $LastExitCode -eq 0){
+ try {
+  $built=Get-Model
+  if($built){Save-BuildKey $built}
+ } catch {}
 }
 if($LastAction -and $LastExitCode -ge 0){
- $suffix=switch($LastAction){'simulate'{'Simulate'}'build'{'Build'}'program'{'Program'}'draw'{'Draw'}'testbench'{'Testbench'}default{$null}}
+ $suffix=switch($LastAction){'simulate'{'Simulate'}'build'{'Build'}'program'{'Program'}'draw'{'Draw'}'testbench'{'Testbench'}'vwf'{'Vwf'}default{$null}}
  if($suffix){
   if($LastExitCode -eq 0){Set-Status (T ('Ok'+$suffix)) 'ok'}
   else{Set-Status ((T ('Fail'+$suffix)) -f $LastExitCode) 'error'}

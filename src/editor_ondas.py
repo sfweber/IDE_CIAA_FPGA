@@ -156,8 +156,21 @@ class Editor:
         stimulus_file = self.stimulus_file(config, base)
         warnings: list[str] = []
         inputs = [port for port in ports if port["direction"] == "in" and port["supported"]]
+        loaded = None
         if stimulus_file.is_file():
-            loaded, warnings = ide.load_stimulus(stimulus_file, [port for port in ports if port["supported"]])
+            try:
+                loaded, warnings = ide.load_stimulus(stimulus_file, [port for port in ports if port["supported"]])
+            except ide.IdeError as error:
+                # El dibujo guardado ya no corresponde al diseño (por ejemplo, se
+                # renombró el reloj). Se aparta y se empieza uno nuevo: si no,
+                # la página no abre y no hay forma de volver a dibujar.
+                backup = ide.backup_path(stimulus_file)
+                stimulus_file.replace(backup)
+                warnings = [
+                    f"El dibujo guardado no corresponde al diseño actual ({str(error).rstrip('.')}). "
+                    f"Se abrió un dibujo nuevo; el anterior quedó en {backup.name}."
+                ]
+        if loaded:
             stimulus = {
                 "clock": loaded["clock"], "period": ide.fs_to_time(loaded["period_fs"]),
                 "cycles": loaded["cycles"], "inputs": loaded["inputs"],
@@ -175,10 +188,8 @@ class Editor:
             "stimulus_exists": stimulus_file.is_file(), "warnings": warnings,
         }
 
-    def save(self, stimulus: dict) -> Path:
-        """Valida los estímulos contra los puertos conocidos y los guarda junto al proyecto."""
-        ide = self.ide
-        config, base = ide.load_project(str(self.project))
+    def stimulus_text(self, config: dict, stimulus: dict) -> str:
+        """Contenido del archivo de estímulos para lo que mandó la página."""
         widths = {port["name"].lower(): port["width"] for port in self.ports}
         inputs = {}
         for name, cells in (stimulus.get("inputs") or {}).items():
@@ -189,7 +200,13 @@ class Editor:
             "period": str(stimulus.get("period", "")).replace(" ", ""), "cycles": stimulus.get("cycles"),
             "inputs": inputs,
         }
-        text = json.dumps(data, indent=1, ensure_ascii=False) + "\n"
+        return json.dumps(data, indent=1, ensure_ascii=False) + "\n"
+
+    def save(self, stimulus: dict) -> Path:
+        """Valida los estímulos contra los puertos conocidos y los guarda junto al proyecto."""
+        ide = self.ide
+        config, base = ide.load_project(str(self.project))
+        text = self.stimulus_text(config, stimulus)
         target = self.stimulus_file(config, base)
         draft = target.with_name(target.name + ".tmp")
         draft.write_text(text, encoding="utf-8")
@@ -202,11 +219,22 @@ class Editor:
         self.link_project(config, base, target)
         return target
 
-    def simulate(self, stimulus: dict) -> dict:
+    def simulate(self, stimulus: dict, persist: bool = True) -> dict:
+        """Simula lo dibujado. Con persist lo guarda antes junto al proyecto.
+
+        Sin persist (la simulación automática al abrir un dibujo que todavía no
+        existe) los estímulos van a la carpeta de trabajo: abrir el editor y
+        cerrarlo sin dibujar no deja un archivo en la carpeta del alumno.
+        """
         ide = self.ide
-        self.save(stimulus)
+        if persist:
+            self.save(stimulus)
         config, base = ide.load_project(str(self.project))
         output = self.scratch(config["name"], "simulacion")
+        if not persist:
+            draft = output / "sin_guardar.estimulos.json"
+            draft.write_text(self.stimulus_text(config, stimulus), encoding="utf-8")
+            config["simulation"] = {**config.get("simulation", {}), "stimulus": str(draft)}
         runner = ide.Runner(output / "execution.log")
         try:
             drawn = ide.with_drawn_simulation(runner, config, base, output)
@@ -320,14 +348,16 @@ def serve(ide, project: str, open_browser: bool = True, port: int = 0) -> None:
             elif url.path == "/api/save":
                 self.run(lambda: {"ok": True, "file": str(editor.save(body.get("stimulus") or {}))})
             elif url.path == "/api/simulate":
-                self.run(lambda: editor.simulate(body.get("stimulus") or {}))
+                self.run(lambda: editor.simulate(body.get("stimulus") or {}, body.get("persist") is not False))
             elif url.path == "/api/view":
                 self.run(editor.view)
             else:
                 self.reply_json({"ok": False, "error": "Pedido desconocido."}, 404)
 
         def run(self, action) -> None:
-            life["last_ping"] = time.monotonic()
+            # Un pedido nuevo desarma el cierre: al recargar la página (F5) el
+            # aviso de salida llega antes que el pedido de la página nueva.
+            life["last_ping"], life["closing_since"] = time.monotonic(), None
             try:
                 with editor.lock:
                     result = action()
